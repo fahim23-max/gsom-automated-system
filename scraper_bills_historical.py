@@ -2,7 +2,7 @@ import os
 import time
 import threading
 import concurrent.futures
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -11,6 +11,17 @@ from sqlalchemy import create_engine, text
 
 URL = "https://gsom.bb.org.bd/index.php/tbill"
 DATABASE_URL = os.environ.get("DATABASE_URL")
+
+# ---- Date range settings -------------------------------------------------
+# By default the script fills from the day AFTER the last date already stored
+# in the database up to TODAY (Bangladesh time). Nothing to edit each time.
+#
+# If you ever want to re-scan older dates to fill gaps, set START_OVERRIDE,
+# e.g. START_OVERRIDE = "2025-09-08". Dates already in the DB are skipped.
+START_OVERRIDE = None
+DEFAULT_START = "2024-01-01"   # used only if the table is empty
+BD_TZ = timezone(timedelta(hours=6))  # Bangladesh time (UTC+6, no daylight saving)
+# --------------------------------------------------------------------------
 
 if not DATABASE_URL:
     raise ValueError("DATABASE_URL secret is missing!")
@@ -60,6 +71,11 @@ def get_existing_dates():
     with engine.connect() as conn:
         res = conn.execute(text('SELECT DISTINCT "Data_Date"::TEXT FROM public.daily_bills'))
         return set(row[0] for row in res.fetchall())
+
+def get_last_date():
+    """Latest Data_Date already stored (None if the table is empty)."""
+    with engine.connect() as conn:
+        return conn.execute(text('SELECT MAX("Data_Date") FROM public.daily_bills')).scalar()
 
 def upsert_records(records):
     if not records:
@@ -124,8 +140,19 @@ def scrape_single_date(date_str):
         return date_str, 0
 
 def main():
-    start_date = datetime.strptime("2024-01-01", "%Y-%m-%d").date()
-    end_date = datetime.strptime("2026-08-27", "%Y-%m-%d").date()
+    # End date = today in Bangladesh time (GitHub Actions servers run in UTC)
+    end_date = datetime.now(BD_TZ).date()
+
+    if START_OVERRIDE:
+        start_date = datetime.strptime(START_OVERRIDE, "%Y-%m-%d").date()
+    else:
+        last_date = get_last_date()
+        if last_date:
+            start_date = last_date + timedelta(days=1)
+        else:
+            start_date = datetime.strptime(DEFAULT_START, "%Y-%m-%d").date()
+
+    print(f"T-Bill backfill range: {start_date} -> {end_date}", flush=True)
 
     existing_dates = get_existing_dates()
     print(f"Found {len(existing_dates)} existing T-Bill dates in DB. Skipping duplicate requests...", flush=True)
@@ -134,6 +161,7 @@ def main():
     curr = start_date
     while curr <= end_date:
         d_str = curr.strftime("%Y-%m-%d")
+        # Bangladesh weekend = Friday (4) and Saturday (5)
         if curr.weekday() not in (4, 5) and d_str not in existing_dates:
             dates.append(d_str)
         curr += timedelta(days=1)
