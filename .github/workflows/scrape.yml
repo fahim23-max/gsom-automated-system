@@ -41,7 +41,7 @@ jobs:
         run: |
           pip install -r requirements.txt
 
-      # Each scraper runs even if the other failed; the run is still marked red at the end.
+      # Each step runs even if an earlier one failed; the run is still marked red at the end.
       - name: Run Bond & FRTB Scraper
         id: bonds
         continue-on-error: true
@@ -52,6 +52,12 @@ jobs:
         continue-on-error: true
         run: python scraper_bills.py
 
+      # Rebuilds curve_daily, bond_rich_cheap and auction_vs_curve from the stored data.
+      - name: Build yield curve and auction analysis
+        id: curve
+        continue-on-error: true
+        run: python build_curve.py
+
       # Re-enables this workflow if GitHub switched its schedule off (commonly used keep-alive trick).
       - name: Keep the schedule alive
         if: always()
@@ -61,14 +67,8 @@ jobs:
           WF=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
           gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${WF}/enable" || echo "keep-alive call failed (ignored)"
 
-      - name: Fail the run if any scraper failed
-        if: steps.bonds.outcome == 'failure' || steps.bills.outcome == 'failure'
+      - name: Fail the run if any step failed
+        if: steps.bonds.outcome == 'failure' || steps.bills.outcome == 'failure' || steps.curve.outcome == 'failure'
         run: |
-          echo "bonds=${{ steps.bonds.outcome }}  bills=${{ steps.bills.outcome }}"
-
-       - name: Build yield curve and auction analysis
-        if: always()          # still runs if an earlier scraper step fails
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: python build_curve.py
+          echo "bonds=${{ steps.bonds.outcome }}  bills=${{ steps.bills.outcome }}  curve=${{ steps.curve.outcome }}"
           exit 1
