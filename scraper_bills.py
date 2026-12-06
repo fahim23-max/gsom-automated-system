@@ -1,13 +1,38 @@
 import os
-from datetime import datetime, timedelta
+import time
+import threading
+import concurrent.futures
+from datetime import datetime, timedelta, timezone
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 from sqlalchemy import create_engine, text
 
 URL = "https://gsom.bb.org.bd/index.php/tbill"
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
-engine = create_engine(DATABASE_URL, connect_args={'prepare_threshold': None})
+# ---- Date range settings -------------------------------------------------
+# By default the script fills from the day AFTER the last date already stored
+# in the database up to TODAY (Bangladesh time). Nothing to edit each time.
+#
+# If you ever want to re-scan older dates to fill gaps, set START_OVERRIDE,
+# e.g. START_OVERRIDE = "2025-09-08". Dates already in the DB are skipped.
+START_OVERRIDE = None
+DEFAULT_START = "2024-01-01"   # used only if the table is empty
+BD_TZ = timezone(timedelta(hours=6))  # Bangladesh time (UTC+6, no daylight saving)
+# --------------------------------------------------------------------------
+
+if not DATABASE_URL:
+    raise ValueError("DATABASE_URL secret is missing!")
+
+# Database connection pool sized for 6 concurrent worker threads
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={'prepare_threshold': None},
+    pool_size=12,
+    max_overflow=6,
+)
 
 UPSERT_SQL = text("""
     INSERT INTO public.daily_bills
@@ -19,26 +44,64 @@ UPSERT_SQL = text("""
         "Market Yield" = EXCLUDED."Market Yield",
         "Market Price" = EXCLUDED."Market Price",
         "Outstanding BDT (in Mill)" = EXCLUDED."Outstanding BDT (in Mill)",
-        "Remaining Maturity" = EXCLUDED."Remaining Maturity";
+        "Remaining Maturity" = EXCLUDED."Remaining Maturity",
+        "Category" = EXCLUDED."Category";
 """)
 
+thread_local = threading.local()
+
+def get_session():
+    """Provides a thread-isolated Session object with robust connection retries."""
+    if not hasattr(thread_local, "session"):
+        session = requests.Session()
+        retry_strategy = Retry(
+            total=5,
+            backoff_factor=1.5,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["POST", "GET"]
+        )
+        adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=10, pool_maxsize=10)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        thread_local.session = session
+    return thread_local.session
+
+def get_existing_dates():
+    """Queries the database to skip dates that already exist."""
+    with engine.connect() as conn:
+        res = conn.execute(text('SELECT DISTINCT "Data_Date"::TEXT FROM public.daily_bills'))
+        return set(row[0] for row in res.fetchall())
+
+def get_last_date():
+    """Latest Data_Date already stored (None if the table is empty)."""
+    with engine.connect() as conn:
+        return conn.execute(text('SELECT MAX("Data_Date") FROM public.daily_bills')).scalar()
+
 def upsert_records(records):
+    if not records:
+        return
     with engine.begin() as conn:
         conn.execute(UPSERT_SQL, records)
 
 def scrape_single_date(date_str):
+    session = get_session()
     picker_value = datetime.strptime(date_str, "%Y-%m-%d").strftime("%d-%b-%y").upper()
     payload = {"picker_date": picker_value, "submit": "Submit"}
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": URL}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": URL
+    }
 
     try:
-        resp = requests.post(URL, data=payload, headers=headers, timeout=15)
+        time.sleep(0.1)  # Micro-delay per worker to prevent socket saturation
+        resp = session.post(URL, data=payload, headers=headers, timeout=30)
         if resp.status_code != 200:
-            return None
+            return date_str, 0
+
         soup = BeautifulSoup(resp.text, 'html.parser')
         table = soup.find("table", {"class": "table"})
         if not table or not table.find("tbody"):
-            return None
+            return date_str, 0
 
         rows = table.find("tbody").find_all("tr")
         records = []
@@ -52,29 +115,81 @@ def scrape_single_date(date_str):
                 out_val = 0.0
 
             records.append({
-                "sl": cols[0], "isin": cols[1], "name": cols[2], "stype": cols[3],
-                "issue": cols[4], "mat": cols[5], "iprice": cols[6], "rem": cols[7],
-                "yield_": cols[8], "price": cols[9], "out": out_val, "cat": "T-Bill",
+                "sl": cols[0],
+                "isin": cols[1],
+                "name": cols[2],
+                "stype": cols[3],
+                "issue": cols[4],
+                "mat": cols[5],
+                "iprice": cols[6],
+                "rem": cols[7],
+                "yield_": cols[8],
+                "price": cols[9],
+                "out": out_val,
+                "cat": "T-Bill",
                 "ddate": date_str,
             })
-        return records or None
-    except Exception:
-        return None
 
-def main():
-    base_date = datetime.now()
-    success = False
-    for i in range(5):
-        target_date = (base_date - timedelta(days=i)).strftime("%Y-%m-%d")
-        print(f"Checking T-Bills for {target_date}...", flush=True)
-        records = scrape_single_date(target_date)
         if records:
             upsert_records(records)
-            print(f"SUCCESS: Synced {len(records)} T-Bills for {target_date}.", flush=True)
-            success = True
-            break
-    if not success:
-        print("No T-Bill records found in the last 5 days.", flush=True)
+            return date_str, len(records)
+        return date_str, 0
+
+    except Exception as e:
+        print(f"[ERROR] {date_str}: {e}", flush=True)
+        return date_str, 0
+
+def main():
+    # End date = today in Bangladesh time (GitHub Actions servers run in UTC)
+    end_date = datetime.now(BD_TZ).date()
+
+    if START_OVERRIDE:
+        start_date = datetime.strptime(START_OVERRIDE, "%Y-%m-%d").date()
+    else:
+        last_date = get_last_date()
+        if last_date:
+            start_date = last_date + timedelta(days=1)
+        else:
+            start_date = datetime.strptime(DEFAULT_START, "%Y-%m-%d").date()
+
+    print(f"T-Bill backfill range: {start_date} -> {end_date}", flush=True)
+
+    existing_dates = get_existing_dates()
+    print(f"Found {len(existing_dates)} existing T-Bill dates in DB. Skipping duplicate requests...", flush=True)
+
+    dates = []
+    curr = start_date
+    while curr <= end_date:
+        d_str = curr.strftime("%Y-%m-%d")
+        # Bangladesh weekend = Friday (4) and Saturday (5)
+        if curr.weekday() not in (4, 5) and d_str not in existing_dates:
+            dates.append(d_str)
+        curr += timedelta(days=1)
+
+    dates.reverse()
+
+    if not dates:
+        print("All T-Bill dates in range are already stored in the database.", flush=True)
+        return
+
+    NUM_WORKERS = 6
+    print(f"Starting T-Bill ingestion for {len(dates)} dates using {NUM_WORKERS} concurrent workers...", flush=True)
+
+    total_rows = 0
+    completed = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
+        futures = {executor.submit(scrape_single_date, d): d for d in dates}
+        for future in concurrent.futures.as_completed(futures):
+            completed += 1
+            d_str, row_count = future.result()
+            if row_count > 0:
+                total_rows += row_count
+                print(f"[{completed}/{len(dates)}] [OK] {d_str} -> +{row_count} T-Bill records", flush=True)
+            else:
+                print(f"[{completed}/{len(dates)}] [SKIP/EMPTY] {d_str}", flush=True)
+
+    print(f"\nFINISHED! Synced a total of {total_rows} T-Bill records.", flush=True)
 
 if __name__ == "__main__":
     main()
