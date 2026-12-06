@@ -1,0 +1,40 @@
+name: Treasury history load (run once, manually)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      TREASURY_MONTHS_BACK: "240"   # 20 years; months already stored are skipped, so a re-run just continues
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Install Playwright browser
+        run: playwright install --with-deps chromium
+
+      - name: Load treasury auction history
+        run: python scraper_treasury_daily.py
+
+      - name: Upload debug snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: treasury-history-debug
+          path: debug_output/
+          if-no-files-found: ignore
