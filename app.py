@@ -1020,7 +1020,7 @@ try:
                 <div class="custom-metric-delta">10Y minus 2Y</div>
             </div>""", unsafe_allow_html=True)
 
-        yc_tab1, yc_tab2, yc_tab3 = st.tabs(["📉 Yield Curve", "⚖️ Bond Rich / Cheap", "🏦 Auctions vs Curve"])
+        yc_tab1, yc_tab2, yc_tab3, yc_tab4 = st.tabs(["📉 Yield Curve", "⚖️ Bond Rich / Cheap", "🏦 Auctions vs Curve", "🗓️ Upcoming Auctions"])
 
         # TAB 1: CURVE
         with yc_tab1:
@@ -1147,7 +1147,58 @@ try:
                                file_name="auctions_vs_curve.xlsx",
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
+        # TAB 4: UPCOMING AUCTIONS (from notified_amounts.csv via build_curve.py)
+        with yc_tab4:
+            try:
+                fc = load_curve_sql("SELECT * FROM public.auction_forecast ORDER BY auction_date, rem_yrs")
+            except Exception:
+                fc = pd.DataFrame()
+            if fc.empty:
+                st.info("No auction calendar loaded yet. Add rows to notified_amounts.csv in the repo and run the workflow.")
+            else:
+                fc["auction_date"] = pd.to_datetime(fc["auction_date"])
+                today = pd.Timestamp.now(tz="Asia/Dhaka").tz_localize(None).normalize()
+                up = fc[fc["auction_date"] >= today]
+                done = fc[fc["auction_date"] < today]
+                st.caption("Low / Central / High: half of past auctions at a similar remaining maturity cleared between Low and High. "
+                           "Bonds use the latest curve before the auction plus past auction spreads; bills use the last cut-off "
+                           "of the same tenor plus the typical change. Pay-as-bid: bids near Low pay most but are often cut; "
+                           "near High are usually accepted.")
+
+                def fc_table(df, with_actual=False):
+                    t = df.copy()
+                    t["auction_date"] = t["auction_date"].dt.strftime("%d %b %Y")
+                    cols = ["auction_date", "type", "tenor", "isin", "rem_yrs", "notified_cr", "curve_yield",
+                            "same_isin_mkt_yield", "low", "central", "high"]
+                    names = ["Auction Date", "Type", "Tenor", "ISIN", "Rem. Yrs", "Notified (Cr)", "Curve %",
+                             "Same Bond Mkt %", "Low %", "Central %", "High %"]
+                    if with_actual:
+                        cols += ["actual_cutoff", "accepted_cr", "miss_bp"]
+                        names += ["Actual Cut-off %", "Accepted (Cr)", "Miss vs Central (bp)"]
+                    t = t[cols]
+                    t.columns = names
+                    t = t.astype(object).where(t.notna(), "-")
+                    pct = {n: "{:.2f}%" for n in names if n.endswith("%")}
+                    return render_centered_html_table(t, format_dict=pct | {"Rem. Yrs": "{:.2f}", "Notified (Cr)": "{:,.0f}",
+                                                                          "Accepted (Cr)": "{:,.0f}", "Miss vs Central (bp)": "{:+.1f}"})
+
+                st.markdown("#### 🗓️ Upcoming auctions")
+                if up.empty:
+                    st.info("No upcoming auctions in the calendar. Add next month's rows to notified_amounts.csv.")
+                else:
+                    st.markdown(fc_table(up), unsafe_allow_html=True)
+
+                if not done.empty:
+                    st.markdown("#### ✅ Completed: forecast vs actual")
+                    st.markdown(fc_table(done.iloc[::-1], with_actual=True), unsafe_allow_html=True)
+                    hits = done["miss_bp"].dropna()
+                    if len(hits):
+                        st.caption(f"Average miss so far: {hits.abs().mean():.0f} bp across {len(hits)} auctions.")
+
+                st.download_button("⬇️ Download forecasts (Excel)", data=to_excel_bytes(fc, "Auction_Forecast"),
+                                   file_name="auction_forecast.xlsx",
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 except Exception as e:
     st.error("🚨 An unhandled exception occurred in the app:")
-    st.code(traceback.format_exc())
+    st.code(traceback.format_exc())
