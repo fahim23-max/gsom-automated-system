@@ -2,13 +2,25 @@ name: Scrape GSOM Data
 
 on:
   schedule:
-    # 10:15 AM BST (UTC+6) is 04:15 AM UTC
-    - cron: '15 4 * * *'
+    # GitHub often delays or skips single cron runs, so there are three attempts a day.
+    # Every scraper only fetches dates that are not stored yet, so extra runs are harmless.
+    - cron: '15 4 * * *'    # 10:15 AM BST
+    - cron: '15 8 * * *'    #  2:15 PM BST
+    - cron: '15 12 * * *'   #  6:15 PM BST
   workflow_dispatch: # Allows manual run anytime
+
+concurrency:
+  group: scrape-gsom
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # only used by the keep-alive step below
 
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -29,13 +41,20 @@ jobs:
       - name: Install Playwright browser (required for Treasury scraper)
         run: playwright install --with-deps chromium
 
+      # Each scraper runs even if an earlier one failed; the run is still marked red at the end.
       - name: Run Bond & FRTB Scraper
+        id: bonds
+        continue-on-error: true
         run: python scraper.py
 
       - name: Run T-Bill Scraper
+        id: bills
+        continue-on-error: true
         run: python scraper_bills.py
 
       - name: Run Treasury Monthly Scraper (current + previous month)
+        id: treasury
+        continue-on-error: true
         run: python scraper_treasury_daily.py
 
       - name: Upload Treasury debug snapshot (only on failure/empty)
@@ -45,3 +64,18 @@ jobs:
           name: treasury-daily-debug
           path: debug_output/
           if-no-files-found: ignore
+
+      # Re-enables this workflow if GitHub switched its schedule off (commonly used keep-alive trick).
+      - name: Keep the schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          WF=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${WF}/enable" || echo "keep-alive call failed (ignored)"
+
+      - name: Fail the run if any scraper failed
+        if: steps.bonds.outcome == 'failure' || steps.bills.outcome == 'failure' || steps.treasury.outcome == 'failure'
+        run: |
+          echo "bonds=${{ steps.bonds.outcome }}  bills=${{ steps.bills.outcome }}  treasury=${{ steps.treasury.outcome }}"
+          exit 1
