@@ -1234,134 +1234,111 @@ try:
                 else:
                     st.info("Enter the password to add or edit auctions.")
 
-            # ---------- forecasts
+            # ---------- forecasts (shared engine: forecast_engine.py, also used by the daily GitHub run)
+            import forecast_engine as fe
+
+            try:
+                flog = load_curve_sql("SELECT * FROM public.forecast_log")
+                flog["auction_date"] = pd.to_datetime(flog["auction_date"])
+            except Exception:
+                flog = pd.DataFrame(columns=fe.LOG_COLS)
+            try:
+                cm_rows = load_curve_sql("SELECT data_date, rate_avg FROM public.call_money WHERE product = 'Overnight'")
+            except Exception:
+                cm_rows = None
+            P = fe.prepare(curve, load_curve_sql("SELECT * FROM public.auction_vs_curve"), cm_rows)
+            today = pd.Timestamp.now(tz="Asia/Dhaka").tz_localize(None).normalize()
+
+            st.caption("How the forecast learns: each forecast is saved before the auction and compared with the result. "
+                       "If recent forecasts for a tenor kept missing in one direction, the next one is shifted by half of that "
+                       "recent average miss (\"Learned Adj.\"). Low / High = forecast ± the typical size of its last 15 misses, so about "
+                       "half of results should land inside. Bonds start from the curve on the day before the auction; bills from the "
+                       "last cut-off plus the call money move. Pay-as-bid: bids near Low pay most but are often cut; near High are "
+                       "usually accepted.")
+            if flog.empty:
+                st.info("The forecast log is built by the daily GitHub run. Until it has run once, forecasts are shown without "
+                        "the learning step.")
+
+            def fmt_table(t, cols, names, extra_fmt=None):
+                t = t[cols].copy()
+                t.columns = names
+                t = t.astype(object).where(t.notna(), "-")
+                f = {n: "{:.2f}%" for n in names if n.endswith("%")}
+                f.update({"Rem. Yrs": "{:.2f}", "Notified (Cr)": "{:,.0f}", "Accepted (Cr)": "{:,.0f}",
+                          "Call Rate Chg (bp)": "{:+.0f}", "Learned Adj. (bp)": "{:+.1f}", "Miss (bp)": "{:+.1f}",
+                          "Last Cut-off Rule Miss (bp)": "{:+.1f}"})
+                f.update(extra_fmt or {})
+                return render_centered_html_table(t, format_dict=f)
+
+            # upcoming
             cal = st.session_state["cal_df"].dropna(subset=["auction_date", "notified_cr"]).copy()
-            if cal.empty:
-                st.info("No auctions in the calendar yet. Upload the calendar PDF above.")
+            cal["auction_date"] = pd.to_datetime(cal["auction_date"])
+            cal_up = cal[cal["auction_date"] >= today]
+            st.markdown("#### 🗓️ Upcoming auctions")
+            if cal_up.empty:
+                st.info("No upcoming auctions. Upload next month's calendar above.")
+                up = pd.DataFrame()
             else:
-                cal["auction_date"] = pd.to_datetime(cal["auction_date"])
-                cal["maturity_date"] = pd.to_datetime(cal["maturity_date"], errors="coerce")
-                bill_days = cal["tenor"].astype(str).str.extract(r"(\d+)\s*days")[0].astype(float)
-                cal["rem_yrs"] = np.where(cal["maturity_date"].notna(),
-                                          (cal["maturity_date"] - cal["auction_date"]).dt.days / 365.25, bill_days / 365)
-
-                hist = load_curve_sql("SELECT * FROM public.auction_vs_curve ORDER BY auction_date")
-                hist["auction_date"] = pd.to_datetime(hist["auction_date"])
-                since = hist["auction_date"].max() - pd.Timedelta(days=900)
-                band = lambda r: "0-3y" if r < 3 else "3-7y" if r < 7 else "7-12y" if r < 12 else "12y+"
-                bh = hist[(hist["type"] == "Bond") & hist["cutoff_vs_curve_bp"].notna() & (hist["auction_date"] >= since)].copy()
-                bh["band"] = bh["rem_yrs"].map(band)
-                bq = bh.groupby("band")["cutoff_vs_curve_bp"].quantile([.25, .5, .75]).unstack()
-                bills = hist[hist["type"] == "Bill"].sort_values("auction_date").copy()
-                bills["chg"] = bills.groupby("bucket")["cut_off_yield"].diff() * 100
-                bill_q = bills[bills["auction_date"] >= since]["chg"].quantile([.25, .5, .75])
-                bills["auc_day"] = bills["auction_date"] - pd.Timedelta(days=1)   # results are listed by settlement date
-
-                # Overnight call money (public.call_money): bill cut-offs move about 0.6 bp per 1 bp change in
-                # the call rate since the previous auction of the same tenor. Fitted here on all stored history.
-                try:
-                    cmh = load_curve_sql("SELECT data_date, rate_avg FROM public.call_money "
-                                         "WHERE product = 'Overnight' ORDER BY data_date")
-                    cmh["data_date"] = pd.to_datetime(cmh["data_date"])
-                except Exception:
-                    cmh = pd.DataFrame(columns=["data_date", "rate_avg"])
-
-                def call_rate_before(day):
-                    x = cmh[cmh["data_date"] < day]
-                    return float(x["rate_avg"].iloc[-1]) if len(x) else np.nan
-
-                bill_model = None
-                if len(cmh) >= 20:
-                    bills["cm"] = [call_rate_before(d) for d in bills["auc_day"]]
-                    bills["cm_chg"] = bills.groupby("bucket")["cm"].diff() * 100
-                    fit_df = bills.dropna(subset=["cm_chg", "chg"])
-                    if len(fit_df) >= 30:
-                        slope, intercept = np.polyfit(fit_df["cm_chg"], fit_df["chg"], 1)
-                        resid = fit_df["chg"] - (intercept + slope * fit_df["cm_chg"])
-                        bill_model = dict(a=intercept, b=slope, q25=resid.quantile(.25), q75=resid.quantile(.75), n=len(fit_df))
+                up = fe.forecast_calendar(cal_up, P, flog).sort_values(["auction_date", "rem_yrs"])
                 mkt_now = load_snapshot("daily_securities", latest_sec_date)
-                mkt_now = (mkt_now.drop_duplicates("ISIN").set_index("ISIN")["Market Yield"]
-                           .astype(str).str.replace("%", "", regex=False).pipe(pd.to_numeric, errors="coerce")
-                           if not mkt_now.empty else pd.Series(dtype=float))
+                mkt = (mkt_now.drop_duplicates("ISIN").set_index("ISIN")["Market Yield"].astype(str)
+                       .str.replace("%", "", regex=False).pipe(pd.to_numeric, errors="coerce")
+                       if not mkt_now.empty else pd.Series(dtype=float))
+                up["same_isin_mkt_yield"] = [mkt.get(i, np.nan) if isinstance(i, str) else np.nan for i in up["isin"]]
+                up["date_str"] = up["auction_date"].dt.strftime("%d %b %Y")
+                st.markdown(fmt_table(
+                    up,
+                    ["date_str", "kind", "tenor", "isin", "rem_yrs", "notified_cr", "curve_yield", "same_isin_mkt_yield",
+                     "call_chg_bp", "bias_bp", "low", "central", "high"],
+                    ["Auction Date", "Type", "Tenor", "ISIN", "Rem. Yrs", "Notified (Cr)", "Curve %", "Same Bond Mkt %",
+                     "Call Rate Chg (bp)", "Learned Adj. (bp)", "Low %", "Central %", "High %"]), unsafe_allow_html=True)
 
-                rows = []
-                for _, r in cal.iterrows():
-                    before = curve[curve["curve_date"] < r["auction_date"]]
-                    cv = before.iloc[-1] if len(before) else curve.iloc[-1]
-                    o = dict(auction_date=r["auction_date"], type=r["type"], tenor=r["tenor"], isin=r["isin"],
-                             rem_yrs=r["rem_yrs"], notified_cr=r["notified_cr"], curve_yield=np.nan,
-                             same_isin_mkt_yield=mkt_now.get(r["isin"], np.nan) if isinstance(r["isin"], str) else np.nan,
-                             low=np.nan, central=np.nan, high=np.nan, actual_cutoff=np.nan, accepted_cr=np.nan,
-                             call_chg_bp=np.nan)
-                    if r["type"] == "Bond" and pd.notna(r["rem_yrs"]) and band(r["rem_yrs"]) in bq.index:
-                        cy = float(ns_curve(r["rem_yrs"], cv))
-                        q = bq.loc[band(r["rem_yrs"])]
-                        o.update(curve_yield=cy, low=cy + q[.25] / 100, central=cy + q[.5] / 100, high=cy + q[.75] / 100)
-                    elif r["type"] == "Bill":
-                        prev = bills[(bills["bucket"] == str(r["tenor"])) & (bills["auc_day"] < r["auction_date"])]
-                        if len(prev):
-                            p = prev.iloc[-1]
-                            lc = float(p["cut_off_yield"])
-                            cm_chg = (call_rate_before(r["auction_date"]) - call_rate_before(p["auc_day"])) * 100
-                            o["call_chg_bp"] = cm_chg
-                            if bill_model is not None and pd.notna(cm_chg):
-                                c = lc + (bill_model["a"] + bill_model["b"] * cm_chg) / 100
-                                o.update(central=c, low=c + bill_model["q25"] / 100, high=c + bill_model["q75"] / 100)
-                            else:
-                                o.update(low=lc + bill_q[.25] / 100, central=lc + bill_q[.5] / 100, high=lc + bill_q[.75] / 100)
-                    win = hist[(hist["auction_date"] >= r["auction_date"]) & (hist["auction_date"] <= r["auction_date"] + pd.Timedelta(days=3))]
-                    hit = win[win["isin"] == r["isin"]] if isinstance(r["isin"], str) else win[win["bucket"] == str(r["tenor"])]
-                    if len(hit):
-                        o.update(actual_cutoff=hit.iloc[0]["cut_off_yield"], accepted_cr=hit.iloc[0]["face_value_accepted"])
-                    rows.append(o)
-                fc = pd.DataFrame(rows)
-                fc["miss_bp"] = (fc["actual_cutoff"] - fc["central"]) * 100
+            # completed (frozen forecasts from the log, never recalculated)
+            done = flog[flog["actual_cutoff"].notna() & flog["central"].notna()].sort_values("auction_date", ascending=False)
+            if not done.empty:
+                st.markdown("#### ✅ Completed: forecast vs actual")
+                st.caption("These forecasts were frozen before each auction. \"Back-test\" rows are past auctions forecast "
+                           "the same way using only information available before them; \"Live\" rows were saved by the daily run.")
+                c1, c2 = st.columns([1, 3])
+                with c1:
+                    show_n = st.selectbox("Show", [20, 50, 100, 300], index=0, format_func=lambda n: f"Last {n} auctions")
+                d = done.head(show_n).copy()
+                d["date_str"] = d["auction_date"].dt.strftime("%d %b %Y")
+                d["inside"] = np.where(d["in_band"] == 1, "✓", "✗")
+                d["record"] = d["source"].map({"live": "Live", "back-test": "Back-test"})
+                st.markdown(fmt_table(
+                    d,
+                    ["date_str", "kind", "tenor", "isin", "low", "central", "high", "actual_cutoff", "miss_bp", "inside",
+                     "naive_miss_bp", "record"],
+                    ["Auction Date", "Type", "Tenor", "ISIN", "Low %", "Central %", "High %", "Actual %", "Miss (bp)",
+                     "In Band", "Last Cut-off Rule Miss (bp)", "Record"]), unsafe_allow_html=True)
 
-                today = pd.Timestamp.now(tz="Asia/Dhaka").tz_localize(None).normalize()
-                up, done = fc[fc["auction_date"] >= today], fc[fc["auction_date"] < today]
-                st.caption("Low / Central / High: half of past auctions at a similar remaining maturity cleared between Low and High. "
-                           "Bonds: latest curve before the auction + past auction spreads. "
-                           + (f"Bills: last cut-off of that tenor + {bill_model['b']:.2f} × change in the overnight call rate since that "
-                              f"auction (fitted on {bill_model['n']} bill auctions). " if bill_model is not None
-                              else "Bills: last cut-off of that tenor + typical change. ")
-                           + 
-                           "Pay-as-bid: bids near Low pay most but are often cut; near High are usually accepted. FRTBs have no forecast.")
-
-                def fc_table(df, with_actual=False):
-                    t = df.copy()
-                    t["auction_date"] = t["auction_date"].dt.strftime("%d %b %Y")
-                    cols = ["auction_date", "type", "tenor", "isin", "rem_yrs", "notified_cr", "curve_yield",
-                            "same_isin_mkt_yield", "call_chg_bp", "low", "central", "high"]
-                    names = ["Auction Date", "Type", "Tenor", "ISIN", "Rem. Yrs", "Notified (Cr)", "Curve %",
-                             "Same Bond Mkt %", "Call Rate Chg (bp)", "Low %", "Central %", "High %"]
-                    if with_actual:
-                        cols += ["actual_cutoff", "accepted_cr", "miss_bp"]
-                        names += ["Actual Cut-off %", "Accepted (Cr)", "Miss vs Central (bp)"]
-                    t = t[cols]
-                    t.columns = names
-                    t = t.astype(object).where(t.notna(), "-")
-                    pct = {n: "{:.2f}%" for n in names if n.endswith("%")}
-                    return render_centered_html_table(t, format_dict=pct | {"Rem. Yrs": "{:.2f}", "Notified (Cr)": "{:,.0f}",
-                                                                          "Accepted (Cr)": "{:,.0f}", "Miss vs Central (bp)": "{:+.1f}",
-                                                                          "Call Rate Chg (bp)": "{:+.0f}"})
-
-                st.markdown("#### 🗓️ Upcoming auctions")
-                if up.empty:
-                    st.info("No upcoming auctions. Upload next month's calendar above.")
+                # scorecard
+                st.markdown("#### 📊 Scorecard")
+                period = st.selectbox("Period", ["Last 3 months", "Last 6 months", "Last 12 months", "Since Jan 2025"], index=1)
+                since = {"Last 3 months": today - pd.Timedelta(days=91), "Last 6 months": today - pd.Timedelta(days=182),
+                         "Last 12 months": today - pd.Timedelta(days=365), "Since Jan 2025": pd.Timestamp("2025-01-01")}[period]
+                sc = fe.scorecard(flog, since)
+                if sc.empty:
+                    st.info("No completed auctions in this period.")
                 else:
-                    st.markdown(fc_table(up), unsafe_allow_html=True)
-                if not done.empty:
-                    st.markdown("#### ✅ Completed: forecast vs actual")
-                    st.markdown(fc_table(done.iloc[::-1], with_actual=True), unsafe_allow_html=True)
-                    hits = done["miss_bp"].dropna()
-                    if len(hits):
-                        st.caption(f"Average miss so far: {hits.abs().mean():.0f} bp across {len(hits)} auctions "
-                                   "(results appear once the auction scraper has stored them).")
-                st.download_button("⬇️ Download forecasts (Excel)", data=to_excel_bytes(fc, "Auction_Forecast"),
-                                   file_name="auction_forecast.xlsx",
-                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                    st.caption("Avg Miss = average size of miss after learning. Direction: negative = actual came in below the "
+                               "forecast. Inside Band % should be near 50. \"Before Learning\" and \"Last Cut-off Rule\" are the "
+                               "same auctions forecast without the learning step, and by simply repeating the last cut-off.")
+                    st.markdown(render_centered_html_table(sc, format_dict={
+                        "Auctions": "{:.0f}", "Avg Miss (bp)": "{:.1f}", "Direction (bp)": "{:+.1f}", "Inside Band %": "{:.0f}%",
+                        "Before Learning (bp)": "{:.1f}", "Last Cut-off Rule (bp)": "{:.1f}"}), unsafe_allow_html=True)
+                    worse = sc[(sc["Group"] != "All") & (sc["Auctions"] >= 5) & (sc["Avg Miss (bp)"] > sc["Last Cut-off Rule (bp)"])]
+                    if len(worse):
+                        st.warning("The model is doing worse than simply repeating the last cut-off for: "
+                                   + ", ".join(worse["Group"]) + ". Treat those forecasts with extra caution.")
+
+            dl = pd.concat([up.drop(columns=["date_str"], errors="ignore"), flog], ignore_index=True)
+            st.download_button("⬇️ Download forecasts and track record (Excel)", data=to_excel_bytes(dl, "Forecasts"),
+                               file_name="auction_forecasts_track_record.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 except Exception as e:
     st.error("🚨 An unhandled exception occurred in the app:")
-    st.code(traceback.format_exc())
+    st.code(traceback.format_exc())

@@ -161,3 +161,13 @@ rich_cheap.to_sql("bond_rich_cheap", engine, schema=None if engine.dialect.name 
                   if_exists="replace", index=False, chunksize=2000, method="multi")
 print(f"curve_daily: {len(curve)} days | auction_vs_curve: {len(av)} | bond_rich_cheap: {len(rich_cheap)}")
 print("latest curve:", curve.iloc[-1][["curve_date", "y_2", "y_5", "y_10", "y_20", "rmse_bp"]].to_dict())
+
+# ---------------------------------------------------------------- forecasts that learn (forecast_engine.py)
+# Freezes forecasts for upcoming calendar auctions, adds results as they arrive, and rebuilds the back-test.
+import traceback
+import forecast_engine
+try:
+    forecast_engine.update_log(engine)
+except Exception:
+    traceback.print_exc()
+    raise
