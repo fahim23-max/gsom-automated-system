@@ -1136,7 +1136,7 @@ try:
                          alt.Tooltip("cutoff_vs_curve_bp:Q", title="Spread bp"), alt.Tooltip("bid_to_cover:Q", title="Bid-to-cover")],
             ).properties(height=360), width="stretch")
 
-            at = v.iloc[::-1][["auction_date", "securities_name", "rem_yrs", "face_value_received", "face_value_accepted",
+            at = v.sort_values(["auction_date", "rem_yrs"])[["auction_date", "securities_name", "rem_yrs", "face_value_received", "face_value_accepted",
                                "bid_to_cover", "cut_off_yield", "curve_yield", "cutoff_vs_curve_bp",
                                "same_isin_mkt_yield", "cutoff_vs_same_isin_bp"]].copy()
             at["auction_date"] = at["auction_date"].dt.strftime("%Y-%m-%d")
@@ -1279,7 +1279,7 @@ try:
                 st.info("No upcoming auctions. Upload next month's calendar above.")
                 up = pd.DataFrame()
             else:
-                up = fe.forecast_calendar(cal_up, P, flog).sort_values(["auction_date", "rem_yrs"])
+                up = fe.forecast_calendar(cal_up, P, flog).sort_values(["auction_date", "kind", "rem_yrs"])
                 mkt_now = load_snapshot("daily_securities", latest_sec_date)
                 mkt = (mkt_now.drop_duplicates("ISIN").set_index("ISIN")["Market Yield"].astype(str)
                        .str.replace("%", "", regex=False).pipe(pd.to_numeric, errors="coerce")
@@ -1294,7 +1294,7 @@ try:
                      "Call Rate Chg (bp)", "Learned Adj. (bp)", "Low %", "Central %", "High %"]), unsafe_allow_html=True)
 
             # completed (frozen forecasts from the log, never recalculated)
-            done = flog[flog["actual_cutoff"].notna() & flog["central"].notna()].sort_values("auction_date", ascending=False)
+            done = flog[flog["actual_cutoff"].notna() & flog["central"].notna()].sort_values(["auction_date", "kind", "rem_yrs"])
             if not done.empty:
                 st.markdown("#### ✅ Completed: forecast vs actual")
                 st.caption("These forecasts were frozen before each auction. \"Back-test\" rows are past auctions forecast "
@@ -1302,7 +1302,7 @@ try:
                 c1, c2 = st.columns([1, 3])
                 with c1:
                     show_n = st.selectbox("Show", [20, 50, 100, 300], index=0, format_func=lambda n: f"Last {n} auctions")
-                d = done.head(show_n).copy()
+                d = done.tail(show_n).copy()          # most recent N, shown oldest first
                 d["date_str"] = d["auction_date"].dt.strftime("%d %b %Y")
                 d["inside"] = np.where(d["in_band"] == 1, "✓", "✗")
                 d["record"] = d["source"].map({"live": "Live", "back-test": "Back-test"})
@@ -1341,4 +1341,4 @@ try:
 
 except Exception as e:
     st.error("🚨 An unhandled exception occurred in the app:")
-    st.code(traceback.format_exc())
+    st.code(traceback.format_exc())
