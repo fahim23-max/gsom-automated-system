@@ -45,7 +45,7 @@ jobs:
       - name: Run Bond & FRTB Scraper
         id: bonds
         continue-on-error: true
-        run: python scraper.py
+        run: python backfill_bonds.py
 
       - name: Run T-Bill Scraper
         id: bills
