@@ -38,7 +38,7 @@ jobs:
         run: |
           pip install -r requirements.txt
 
-      - name: Install Playwright browser (required for Treasury scraper)
+      - name: Install Playwright browser (required for the Treasury and Bangladesh Bank scrapers)
         run: playwright install --with-deps chromium
 
       # Each scraper runs even if an earlier one failed; the run is still marked red at the end.
@@ -52,16 +52,21 @@ jobs:
         continue-on-error: true
         run: python scraper_bills.py
 
-      - name: Run Treasury Monthly Scraper (current + previous month)
+      - name: Run Treasury Auctions Scraper (current + previous month)
         id: treasury
         continue-on-error: true
         run: python scraper_treasury_daily.py
 
-      - name: Upload Treasury debug snapshot (only on failure/empty)
+      - name: Run Bangladesh Bank Money Market Scraper (call money, DOMMR/BOFR, repo, FX spot)
+        id: market
+        continue-on-error: true
+        run: python bb_market_scraper.py --mode latest
+
+      - name: Upload debug snapshots (only if a scraper saved any)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: treasury-daily-debug
+          name: scraper-debug
           path: debug_output/
           if-no-files-found: ignore
 
@@ -75,7 +80,7 @@ jobs:
           gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${WF}/enable" || echo "keep-alive call failed (ignored)"
 
       - name: Fail the run if any scraper failed
-        if: steps.bonds.outcome == 'failure' || steps.bills.outcome == 'failure' || steps.treasury.outcome == 'failure'
+        if: steps.bonds.outcome == 'failure' || steps.bills.outcome == 'failure' || steps.treasury.outcome == 'failure' || steps.market.outcome == 'failure'
         run: |
-          echo "bonds=${{ steps.bonds.outcome }}  bills=${{ steps.bills.outcome }}  treasury=${{ steps.treasury.outcome }}"
+          echo "bonds=${{ steps.bonds.outcome }}  bills=${{ steps.bills.outcome }}  treasury=${{ steps.treasury.outcome }}  market=${{ steps.market.outcome }}"
           exit 1
