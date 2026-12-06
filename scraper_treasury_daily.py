@@ -1,6 +1,8 @@
 import os
+import random
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from bs4 import BeautifulSoup
 from sqlalchemy import create_engine, text
@@ -162,38 +164,146 @@ def month_list(now, n):
     return out
 
 
+# --- Robustness settings --------------------------------------------------------------
+ATTEMPTS = 3                     # tries per month
+BACKOFF_SECONDS = [5, 20, 60]    # wait after a failed try 1, 2, ...
+ROTATE_EVERY = 20                # start a fresh browser session every N months
+MAX_CONSECUTIVE_FAILS = 4        # stop early (progress is saved) if this many months in a row fail
+PAUSE_RANGE = (2.0, 4.0)         # polite pause between months, in seconds
+MAX_DEBUG_SNAPSHOTS = 3
+BLOCK_WORDS = ["access denied", "forbidden", "captcha", "too many requests", "just a moment",
+               "attention required", "temporarily blocked", "rate limit"]
+
+
+def looks_blocked(html):
+    low = (html or "").lower()
+    return any(w in low for w in BLOCK_WORDS)
+
+
 def fetch_month_html(page, month_name, year_str):
+    """Load the treasury page FRESH, type the month into the date box, press Search, return the HTML.
+    Loading the page every time means one bad response can no longer break all the following months."""
+    page.goto(TREASURY_URL, timeout=60000, wait_until="domcontentloaded")
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    # raises a clear timeout if the page has no search form (error page, block page, ...)
+    page.wait_for_selector("input.datepicker-here", timeout=20000)
+
     dt = datetime.strptime(f"{month_name} {year_str}", "%b %Y")
     picker_value = dt.strftime("%B, %Y")  # e.g. "September, 2026"
-
-    page.evaluate(f"""
-        const input = document.querySelector('input.datepicker-here');
-        if (input) {{
-            input.value = "{picker_value}";
-            input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-            input.dispatchEvent(new Event('change', {{ bubbles: true }}));
-        }}
-    """)
+    page.evaluate(
+        """(v) => {
+            const input = document.querySelector('input.datepicker-here');
+            if (input) {
+                input.value = v;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+        }""",
+        picker_value,
+    )
     page.wait_for_timeout(800)
 
     submit_btn = page.locator("input[name='submit'], button[type='submit']")
     if submit_btn.count() > 0:
         submit_btn.first.click()
     else:
-        page.evaluate("document.querySelector('form#search-form').submit();")
+        page.evaluate("""() => {
+            const f = document.querySelector('form');
+            if (!f) throw new Error('search form not found on the page');
+            f.submit();
+        }""")
 
-    page.wait_for_load_state("networkidle", timeout=20000)
+    try:
+        page.wait_for_load_state("networkidle", timeout=20000)
+    except Exception:
+        pass
     page.wait_for_timeout(1000)
     return page.content()
 
 
-def save_debug(page, html_content, label):
-    os.makedirs(DEBUG_DIR, exist_ok=True)
-    safe = label.replace(" ", "_")
-    with open(f"{DEBUG_DIR}/{safe}.html", "w", encoding="utf-8") as f:
-        f.write(html_content)
-    page.screenshot(path=f"{DEBUG_DIR}/{safe}.png", full_page=True)
-    print(f"  Saved debug snapshot to {DEBUG_DIR}/{safe}.*", flush=True)
+def make_snapshot_saver():
+    count = [0]
+
+    def save(page, html_content, label):
+        if count[0] >= MAX_DEBUG_SNAPSHOTS:
+            return
+        try:
+            os.makedirs(DEBUG_DIR, exist_ok=True)
+            safe = label.replace(" ", "_")
+            with open(f"{DEBUG_DIR}/{safe}.html", "w", encoding="utf-8") as f:
+                f.write(html_content or page.content())
+            page.screenshot(path=f"{DEBUG_DIR}/{safe}.png", full_page=True)
+            count[0] += 1
+            print(f"  Saved debug snapshot {DEBUG_DIR}/{safe}.*", flush=True)
+        except Exception as e:
+            print(f"  (could not save debug snapshot: {e})", flush=True)
+    return save
+
+
+def scrape_months(new_session, fetch, tasks, save_snapshot, upsert=None, sleep=time.sleep):
+    """Scrape the (month, year) tasks one by one. Retries with a fresh browser session, rotates the
+    session regularly, and stops early (keeping everything saved so far) if the site keeps failing."""
+    upsert = upsert or upsert_records
+    ctx, page = new_session()
+    total_rows, consecutive_failed = 0, 0
+    failed, empty = [], []
+    stopped_early = False
+
+    for i, (m, y) in enumerate(tasks, 1):
+        label, tag = f"{m} {y}", f"[{i}/{len(tasks)}]"
+        if i > 1 and (i - 1) % ROTATE_EVERY == 0:
+            ctx.close()
+            ctx, page = new_session()
+
+        records, last_err, html = [], None, ""
+        for attempt in range(1, ATTEMPTS + 1):
+            try:
+                html = fetch(page, m, y)
+                records = parse_treasury_table(html, m, y)
+                last_err = None
+                if records or attempt >= 2:
+                    break
+                print(f"{tag} {label}: empty result"
+                      f"{' (page looks blocked)' if looks_blocked(html) else ''} - retrying with a fresh session", flush=True)
+            except Exception as e:
+                last_err = e
+                print(f"{tag} [ERROR] {label} (attempt {attempt}): {str(e).splitlines()[0][:200]}", flush=True)
+                if attempt == ATTEMPTS:
+                    break
+            sleep(BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS)) - 1])
+            ctx.close()
+            ctx, page = new_session()
+
+        if records:
+            upsert(records)
+            total_rows += len(records)
+            consecutive_failed = 0
+            print(f"{tag} [OK] {label} -> {len(records)} records", flush=True)
+        elif last_err is not None:
+            failed.append(label)
+            consecutive_failed += 1
+            print(f"{tag} [FAILED] {label}", flush=True)
+            save_snapshot(page, html, f"failed_{label}")
+        else:
+            empty.append(label)
+            print(f"{tag} [EMPTY] {label}{' (page looks blocked)' if looks_blocked(html) else ''}", flush=True)
+            save_snapshot(page, html, f"empty_{label}")
+
+        if consecutive_failed >= MAX_CONSECUTIVE_FAILS:
+            print(f"Stopping early: {consecutive_failed} months in a row failed. The site may be blocking or "
+                  f"down. Everything scraped so far is saved - run again later to continue.", flush=True)
+            stopped_early = True
+            break
+        sleep(random.uniform(*PAUSE_RANGE))
+
+    try:
+        ctx.close()
+    except Exception:
+        pass
+    return {"total_rows": total_rows, "failed": failed, "empty": empty, "stopped_early": stopped_early}
 
 
 def main():
@@ -201,84 +311,46 @@ def main():
     print(f"Found {len(existing_periods)} existing periods in {TABLE}.", flush=True)
 
     now = datetime.now(BD_TZ)
-    target_tasks = []
+    tasks = []
     for i, (m_str, y_str) in enumerate(month_list(now, MONTHS_BACK)):
         period_key = f"{m_str}-{y_str}"
-        # Recent months are ALWAYS re-scraped (new auctions keep appearing in the
-        # current month); older months are scraped only if not already stored.
+        # Recent months are ALWAYS re-scraped (new auctions keep appearing in the current month);
+        # older months are scraped only if not already stored.
         if i < ALWAYS_REFRESH or period_key not in existing_periods:
-            target_tasks.append((m_str, y_str))
+            tasks.append((m_str, y_str))
 
-    print(f"Starting Playwright scraper for {len(target_tasks)} periods "
-          f"(oldest back to {MONTHS_BACK} months)...", flush=True)
-
-    total_rows = 0
-    completed = 0
-    debug_saved = False
+    print(f"Starting Playwright scraper for {len(tasks)} periods (oldest back to {MONTHS_BACK} months)...", flush=True)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
             args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-setuid-sandbox"],
         )
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            viewport={"width": 1920, "height": 1080},
-            locale="en-US",
-            timezone_id="Asia/Dhaka",
-        )
-        context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-        )
-        page = context.new_page()
 
-        response = page.goto(TREASURY_URL, timeout=60000, wait_until="domcontentloaded")
-        print(f"Initial page load status: {response.status if response else 'no response'}", flush=True)
-        try:
-            page.wait_for_load_state("networkidle", timeout=15000)
-        except Exception:
-            print("Page never became fully idle on first load - continuing anyway.", flush=True)
-        page.wait_for_timeout(2000)
+        def new_session():
+            ctx = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                           "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                viewport={"width": 1920, "height": 1080},
+                locale="en-US",
+                timezone_id="Asia/Dhaka",
+            )
+            ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+            page = ctx.new_page()
+            page.set_default_timeout(30000)
+            return ctx, page
 
-        for month_name, year_str in target_tasks:
-            completed += 1
-            period_label = f"{month_name} {year_str}"
-            tag = f"[{completed}/{len(target_tasks)}]"
-
-            html_content = ""
-            records = []
-            for attempt in (1, 2):
-                try:
-                    html_content = fetch_month_html(page, month_name, year_str)
-                    records = parse_treasury_table(html_content, month_name, year_str)
-                    break
-                except Exception as e:
-                    print(f"{tag} [ERROR] {period_label} (attempt {attempt}): {e}", flush=True)
-                    if attempt == 2 and not debug_saved:
-                        try:
-                            save_debug(page, page.content(), f"error_{period_label}")
-                            debug_saved = True
-                        except Exception:
-                            pass
-
-            if records:
-                upsert_records(records)
-                total_rows += len(records)
-                print(f"{tag} [OK] {period_label} -> {len(records)} records", flush=True)
-            else:
-                print(f"{tag} [SKIP/EMPTY] {period_label}", flush=True)
-                if html_content and not debug_saved:
-                    save_debug(page, html_content, f"empty_{period_label}")
-                    debug_saved = True
-
+        stats = scrape_months(new_session, fetch_month_html, tasks, make_snapshot_saver())
         browser.close()
 
-    print(f"\nFINISHED! Synced a total of {total_rows} records.", flush=True)
+    print(f"\nFINISHED! Synced {stats['total_rows']} records. "
+          f"Failed months: {len(stats['failed'])} | empty months: {len(stats['empty'])}", flush=True)
+    if stats["failed"]:
+        print("Failed:", ", ".join(stats["failed"][:30]), flush=True)
 
-    # Fail loudly: previously a run that scraped nothing still ended "green".
-    if total_rows == 0:
-        print("ERROR: no rows were scraped at all - marking this run as FAILED.", flush=True)
+    # Fail loudly so the run shows red, but progress is already saved and a re-run continues.
+    if stats["stopped_early"] or stats["total_rows"] == 0:
+        print("ERROR: run incomplete - marking it as FAILED.", flush=True)
         sys.exit(1)
 
 
