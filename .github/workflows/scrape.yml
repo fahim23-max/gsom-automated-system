@@ -7,9 +7,9 @@ on:
   schedule:
     # GitHub often delays or skips single cron runs, so there are three attempts a day.
     # Every scraper only fetches dates that are not stored yet, so extra runs are harmless.
-    - cron: '15 4 * * *'    # 10:15 AM BST
-    - cron: '15 8 * * *'    #  2:15 PM BST
-    - cron: '15 12 * * *'   #  6:15 PM BST
+    - cron: '15 2 * * *'    # 8:15 AM BST
+    - cron: '15 4 * * *'    #  10:15 AM BST
+    - cron: '15 10 * * *'   #  6:15 PM BST
   workflow_dispatch: # Allows manual run anytime
 
 concurrency:
