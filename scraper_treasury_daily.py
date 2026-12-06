@@ -73,12 +73,20 @@ def upsert_records(records):
         conn.execute(UPSERT_SQL, records)
 
 
-ISIN_RE = re.compile(r"^(\S+)\s*(.*)$")
+ISIN_PATTERN = re.compile(r"^(BD[0-9A-Z]{10})")   # Bangladeshi ISINs: 'BD' + 10 alphanumerics, no space needed
+ISIN_RE = re.compile(r"^(\S+)\s*(.*)$")            # fallback for anything that isn't a standard ISIN
 
 
 def split_isin(raw):
-    """'BD0929441204 (Re-issuance: 2.73 Yr.)' -> ('BD0929441204', '(Re-issuance: 2.73 Yr.)')"""
+    """'BD0929441204 (Re-issuance: 2.73 Yr.)' -> ('BD0929441204', '(Re-issuance: 2.73 Yr.)')
+    'BD0925171029(Re-issuance: 1.75 Yr.)' (no space) -> same correct split, instead of the ISIN
+    field swallowing '(Re-issuance:' because there is no whitespace to split on."""
     raw = raw.strip()
+    if raw.startswith("(") and raw.endswith(")") and ISIN_PATTERN.match(raw[1:-1]):
+        raw = raw[1:-1]   # e.g. '(BD0928261058)' -> 'BD0928261058'
+    m = ISIN_PATTERN.match(raw)
+    if m:
+        return m.group(1), raw[m.end():].strip()
     m = ISIN_RE.match(raw)
     if not m:
         return "", ""
