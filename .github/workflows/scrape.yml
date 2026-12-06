@@ -65,4 +65,10 @@ jobs:
         if: steps.bonds.outcome == 'failure' || steps.bills.outcome == 'failure'
         run: |
           echo "bonds=${{ steps.bonds.outcome }}  bills=${{ steps.bills.outcome }}"
+
+       - name: Build yield curve and auction analysis
+        if: always()          # still runs if an earlier scraper step fails
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python build_curve.py
           exit 1
