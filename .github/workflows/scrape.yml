@@ -1,5 +1,8 @@
 name: Scrape GSOM Data
 
+# Bonds, FRTBs and T-bills only (the GSOM site). The Bangladesh Bank website scrapers
+# (treasury auctions, money market) are in a separate workflow: bb_site.yml
+
 on:
   schedule:
     # GitHub often delays or skips single cron runs, so there are three attempts a day.
@@ -20,7 +23,7 @@ permissions:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
 
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -38,10 +41,7 @@ jobs:
         run: |
           pip install -r requirements.txt
 
-      - name: Install Playwright browser (required for the Treasury and Bangladesh Bank scrapers)
-        run: playwright install --with-deps chromium
-
-      # Each scraper runs even if an earlier one failed; the run is still marked red at the end.
+      # Each scraper runs even if the other failed; the run is still marked red at the end.
       - name: Run Bond & FRTB Scraper
         id: bonds
         continue-on-error: true
@@ -51,24 +51,6 @@ jobs:
         id: bills
         continue-on-error: true
         run: python scraper_bills.py
-
-      - name: Run Treasury Auctions Scraper (current + previous month)
-        id: treasury
-        continue-on-error: true
-        run: python scraper_treasury_daily.py
-
-      - name: Run Bangladesh Bank Money Market Scraper (call money, DOMMR/BOFR, repo, FX spot)
-        id: market
-        continue-on-error: true
-        run: python bb_market_scraper.py --mode latest
-
-      - name: Upload debug snapshots (only if a scraper saved any)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: scraper-debug
-          path: debug_output/
-          if-no-files-found: ignore
 
       # Re-enables this workflow if GitHub switched its schedule off (commonly used keep-alive trick).
       - name: Keep the schedule alive
@@ -80,7 +62,7 @@ jobs:
           gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${WF}/enable" || echo "keep-alive call failed (ignored)"
 
       - name: Fail the run if any scraper failed
-        if: steps.bonds.outcome == 'failure' || steps.bills.outcome == 'failure' || steps.treasury.outcome == 'failure' || steps.market.outcome == 'failure'
+        if: steps.bonds.outcome == 'failure' || steps.bills.outcome == 'failure'
         run: |
-          echo "bonds=${{ steps.bonds.outcome }}  bills=${{ steps.bills.outcome }}  treasury=${{ steps.treasury.outcome }}  market=${{ steps.market.outcome }}"
+          echo "bonds=${{ steps.bonds.outcome }}  bills=${{ steps.bills.outcome }}"
           exit 1
