@@ -1,0 +1,65 @@
+name: BB Money Market - probe / backfill (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "probe = test the date search first, backfill = fetch older dates, latest = just the latest days"
+        type: choice
+        options: [probe, backfill, latest]
+        default: probe
+      from_date:
+        description: "Start date YYYY-MM-DD (backfill; the date to test for probe)"
+        default: "2022-09-12"
+      to_date:
+        description: "End date YYYY-MM-DD (backfill; empty = today)"
+        default: ""
+      pages:
+        description: "Comma list: call_money,ref_rate,repo,fx_spot (empty = default for the mode)"
+        default: ""
+
+concurrency:
+  group: bb-market-data
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install sqlalchemy "psycopg[binary]" beautifulsoup4 playwright
+          playwright install --with-deps chromium
+
+      - name: Run scraper
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            python bb_market_scraper.py \
+              --mode "${{ inputs.mode }}" \
+              --from "${{ inputs.from_date }}" \
+              --to "${{ inputs.to_date }}" \
+              --pages "${{ inputs.pages }}" \
+              --max-minutes 330
+          else
+            python bb_market_scraper.py --mode latest
+          fi
+
+      - name: Save debug files (if any)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug_output
+          path: debug_output/
+          if-no-files-found: ignore
