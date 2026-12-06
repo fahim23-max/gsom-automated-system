@@ -1147,23 +1147,148 @@ try:
                                file_name="auctions_vs_curve.xlsx",
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-        # TAB 4: UPCOMING AUCTIONS (from notified_amounts.csv via build_curve.py)
+        # TAB 4: UPCOMING AUCTIONS
+        # The calendar is kept in public.notified_amounts. Upload Bangladesh Bank's PDF (or type rows),
+        # check the table, press Save. Forecasts are worked out right here from the curve.
         with yc_tab4:
-            try:
-                fc = load_curve_sql("SELECT * FROM public.auction_forecast ORDER BY auction_date, rem_yrs")
-            except Exception:
-                fc = pd.DataFrame()
-            if fc.empty:
-                st.info("No auction calendar loaded yet. Add rows to notified_amounts.csv in the repo and run the workflow.")
+            import re as _re
+            import io as _io
+
+            CAL_COLS = ["auction_date", "type", "tenor", "isin", "maturity_date", "coupon", "notified_cr"]
+            _MON = r"\d{1,2}-[A-Za-z]{3}-\d{2,4}"
+
+            def parse_bb_calendar(pdf_bytes):
+                from pypdf import PdfReader
+                txt = "\n".join((p.extract_text() or "") for p in PdfReader(_io.BytesIO(pdf_bytes)).pages)
+                txt = _re.sub(r"[ \t]+", " ", txt)
+                out = []
+                pat = (r"(?m)^\s*\d{1,2}\s+(\d{1,3})\s*(?:Y(?:ears?|rs?)?)?\s*(FRTB)?.*?(BD\d{10})\s+(" + _MON + r")\s+("
+                       + _MON + r")\s+(?:([\d.]+)\s*%\s+)?(" + _MON + r")\s+([\d,]+(?:\.\d+)?)")
+                for m in _re.finditer(pat, txt, _re.S):
+                    tn, frtb, isin, _iss, mat, cpn, auc, amt = m.groups()
+                    out.append(dict(auction_date=pd.to_datetime(auc, format="mixed", dayfirst=True).date(),
+                                    type="FRTB" if (frtb or "FRTB" in m.group(0)) else "Bond", tenor=f"{int(tn)}yr",
+                                    isin=isin, maturity_date=pd.to_datetime(mat, format="mixed", dayfirst=True).date(),
+                                    coupon=float(cpn) if cpn else None, notified_cr=float(amt.replace(",", ""))))
+                return pd.DataFrame(out, columns=CAL_COLS)
+
+            def load_calendar():
+                try:
+                    with engine.connect() as conn:
+                        d = pd.read_sql(text("SELECT * FROM public.notified_amounts"), conn)
+                except Exception:
+                    d = pd.DataFrame(columns=CAL_COLS)
+                for c in ["auction_date", "maturity_date"]:
+                    d[c] = pd.to_datetime(d[c], errors="coerce").dt.date
+                return d.reindex(columns=CAL_COLS)
+
+            if "cal_df" not in st.session_state:
+                st.session_state["cal_df"] = load_calendar()
+
+            # ---------- add / edit the calendar
+            upload_pw = os.environ.get("UPLOAD_PASSWORD")
+            with st.expander("➕ Add or edit auctions (upload Bangladesh Bank's calendar PDF)",
+                             expanded=st.session_state["cal_df"].empty):
+                pw_ok = True
+                if upload_pw:
+                    pw_ok = st.text_input("Password", type="password") == upload_pw
+                if pw_ok:
+                    up_file = st.file_uploader("Calendar PDF (T-bond re-issuance / auction calendar)", type=["pdf"])
+                    if up_file is not None and st.session_state.get("cal_last_file") != up_file.file_id:
+                        try:
+                            new_rows = parse_bb_calendar(up_file.getvalue())
+                        except Exception as ex:
+                            new_rows = pd.DataFrame()
+                            st.error(f"Could not read that PDF: {ex}")
+                        st.session_state["cal_last_file"] = up_file.file_id
+                        if new_rows.empty:
+                            st.warning("No auctions found in that PDF. You can type the rows into the table below instead.")
+                        else:
+                            merged = pd.concat([st.session_state["cal_df"], new_rows], ignore_index=True)
+                            merged["_k"] = merged["auction_date"].astype(str) + "|" + merged["isin"].fillna(merged["tenor"]).astype(str)
+                            st.session_state["cal_df"] = merged.drop_duplicates("_k", keep="last").drop(columns="_k").reset_index(drop=True)
+                            st.success(f"Read {len(new_rows)} auctions from the PDF. Check them below, then press 💾 Save.")
+
+                    st.caption("Edit any cell, add a row with the + at the bottom, or tick rows and press the bin to delete. "
+                               "For T-bills: Type = Bill, Tenor = 91 days / 182 days / 364 days, leave ISIN, maturity and coupon blank.")
+                    edited = st.data_editor(
+                        st.session_state["cal_df"].sort_values("auction_date", na_position="last").reset_index(drop=True),
+                        num_rows="dynamic", hide_index=True, width="stretch", key="cal_editor",
+                        column_config={
+                            "auction_date": st.column_config.DateColumn("Auction Date", format="DD MMM YYYY", required=True),
+                            "type": st.column_config.SelectboxColumn("Type", options=["Bond", "Bill", "FRTB"], required=True),
+                            "tenor": st.column_config.SelectboxColumn("Tenor", options=["91 days", "182 days", "364 days", "2yr", "3yr",
+                                                                                         "5yr", "10yr", "15yr", "20yr"], required=True),
+                            "isin": st.column_config.TextColumn("ISIN"),
+                            "maturity_date": st.column_config.DateColumn("Maturity Date", format="DD MMM YYYY"),
+                            "coupon": st.column_config.NumberColumn("Coupon %", format="%.2f"),
+                            "notified_cr": st.column_config.NumberColumn("Notified (Cr)", format="%,.0f", required=True),
+                        })
+                    if st.button("💾 Save calendar", type="primary"):
+                        save = edited.dropna(subset=["auction_date", "type", "tenor", "notified_cr"]).copy()
+                        save["isin"] = save["isin"].replace("", None)
+                        save.to_sql("notified_amounts", engine, schema="public", if_exists="replace", index=False)
+                        st.session_state["cal_df"] = load_calendar()
+                        st.success(f"Saved {len(save)} auctions.")
+                        st.rerun()
+                else:
+                    st.info("Enter the password to add or edit auctions.")
+
+            # ---------- forecasts
+            cal = st.session_state["cal_df"].dropna(subset=["auction_date", "notified_cr"]).copy()
+            if cal.empty:
+                st.info("No auctions in the calendar yet. Upload the calendar PDF above.")
             else:
-                fc["auction_date"] = pd.to_datetime(fc["auction_date"])
+                cal["auction_date"] = pd.to_datetime(cal["auction_date"])
+                cal["maturity_date"] = pd.to_datetime(cal["maturity_date"], errors="coerce")
+                bill_days = cal["tenor"].astype(str).str.extract(r"(\d+)\s*days")[0].astype(float)
+                cal["rem_yrs"] = np.where(cal["maturity_date"].notna(),
+                                          (cal["maturity_date"] - cal["auction_date"]).dt.days / 365.25, bill_days / 365)
+
+                hist = load_curve_sql("SELECT * FROM public.auction_vs_curve ORDER BY auction_date")
+                hist["auction_date"] = pd.to_datetime(hist["auction_date"])
+                since = hist["auction_date"].max() - pd.Timedelta(days=900)
+                band = lambda r: "0-3y" if r < 3 else "3-7y" if r < 7 else "7-12y" if r < 12 else "12y+"
+                bh = hist[(hist["type"] == "Bond") & hist["cutoff_vs_curve_bp"].notna() & (hist["auction_date"] >= since)].copy()
+                bh["band"] = bh["rem_yrs"].map(band)
+                bq = bh.groupby("band")["cutoff_vs_curve_bp"].quantile([.25, .5, .75]).unstack()
+                bills = hist[hist["type"] == "Bill"].sort_values("auction_date").copy()
+                bills["chg"] = bills.groupby("bucket")["cut_off_yield"].diff() * 100
+                bill_q = bills[bills["auction_date"] >= since]["chg"].quantile([.25, .5, .75])
+                last_bill = bills.groupby("bucket").tail(1).set_index("bucket")
+                mkt_now = load_snapshot("daily_securities", latest_sec_date)
+                mkt_now = (mkt_now.drop_duplicates("ISIN").set_index("ISIN")["Market Yield"]
+                           .astype(str).str.replace("%", "", regex=False).pipe(pd.to_numeric, errors="coerce")
+                           if not mkt_now.empty else pd.Series(dtype=float))
+
+                rows = []
+                for _, r in cal.iterrows():
+                    before = curve[curve["curve_date"] < r["auction_date"]]
+                    cv = before.iloc[-1] if len(before) else curve.iloc[-1]
+                    o = dict(auction_date=r["auction_date"], type=r["type"], tenor=r["tenor"], isin=r["isin"],
+                             rem_yrs=r["rem_yrs"], notified_cr=r["notified_cr"], curve_yield=np.nan,
+                             same_isin_mkt_yield=mkt_now.get(r["isin"], np.nan) if isinstance(r["isin"], str) else np.nan,
+                             low=np.nan, central=np.nan, high=np.nan, actual_cutoff=np.nan, accepted_cr=np.nan)
+                    if r["type"] == "Bond" and pd.notna(r["rem_yrs"]) and band(r["rem_yrs"]) in bq.index:
+                        cy = float(ns_curve(r["rem_yrs"], cv))
+                        q = bq.loc[band(r["rem_yrs"])]
+                        o.update(curve_yield=cy, low=cy + q[.25] / 100, central=cy + q[.5] / 100, high=cy + q[.75] / 100)
+                    elif r["type"] == "Bill" and str(r["tenor"]) in last_bill.index:
+                        lc = float(last_bill.loc[str(r["tenor"]), "cut_off_yield"])
+                        o.update(low=lc + bill_q[.25] / 100, central=lc + bill_q[.5] / 100, high=lc + bill_q[.75] / 100)
+                    win = hist[(hist["auction_date"] >= r["auction_date"]) & (hist["auction_date"] <= r["auction_date"] + pd.Timedelta(days=3))]
+                    hit = win[win["isin"] == r["isin"]] if isinstance(r["isin"], str) else win[win["bucket"] == str(r["tenor"])]
+                    if len(hit):
+                        o.update(actual_cutoff=hit.iloc[0]["cut_off_yield"], accepted_cr=hit.iloc[0]["face_value_accepted"])
+                    rows.append(o)
+                fc = pd.DataFrame(rows)
+                fc["miss_bp"] = (fc["actual_cutoff"] - fc["central"]) * 100
+
                 today = pd.Timestamp.now(tz="Asia/Dhaka").tz_localize(None).normalize()
-                up = fc[fc["auction_date"] >= today]
-                done = fc[fc["auction_date"] < today]
+                up, done = fc[fc["auction_date"] >= today], fc[fc["auction_date"] < today]
                 st.caption("Low / Central / High: half of past auctions at a similar remaining maturity cleared between Low and High. "
-                           "Bonds use the latest curve before the auction plus past auction spreads; bills use the last cut-off "
-                           "of the same tenor plus the typical change. Pay-as-bid: bids near Low pay most but are often cut; "
-                           "near High are usually accepted.")
+                           "Bonds: latest curve before the auction + past auction spreads. Bills: last cut-off of that tenor + typical change. "
+                           "Pay-as-bid: bids near Low pay most but are often cut; near High are usually accepted. FRTBs have no forecast.")
 
                 def fc_table(df, with_actual=False):
                     t = df.copy()
@@ -1184,20 +1309,20 @@ try:
 
                 st.markdown("#### 🗓️ Upcoming auctions")
                 if up.empty:
-                    st.info("No upcoming auctions in the calendar. Add next month's rows to notified_amounts.csv.")
+                    st.info("No upcoming auctions. Upload next month's calendar above.")
                 else:
                     st.markdown(fc_table(up), unsafe_allow_html=True)
-
                 if not done.empty:
                     st.markdown("#### ✅ Completed: forecast vs actual")
                     st.markdown(fc_table(done.iloc[::-1], with_actual=True), unsafe_allow_html=True)
                     hits = done["miss_bp"].dropna()
                     if len(hits):
-                        st.caption(f"Average miss so far: {hits.abs().mean():.0f} bp across {len(hits)} auctions.")
-
+                        st.caption(f"Average miss so far: {hits.abs().mean():.0f} bp across {len(hits)} auctions "
+                                   "(results appear once the auction scraper has stored them).")
                 st.download_button("⬇️ Download forecasts (Excel)", data=to_excel_bytes(fc, "Auction_Forecast"),
                                    file_name="auction_forecast.xlsx",
                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
 
 except Exception as e:
     st.error("🚨 An unhandled exception occurred in the app:")

@@ -152,93 +152,11 @@ av = pd.DataFrame({
     "cutoff_vs_same_isin_bp": ((a["Cut_Off_Yield"] - a["SameISIN_MktYield"]) * 100).round(1),
 })
 
-# ---------------------------------------------------------------- upcoming auction forecasts
-# notified_amounts.csv (in the repo, next to this script) holds Bangladesh Bank's monthly
-# auction calendar: auction_date,type,tenor,isin,maturity_date,coupon,notified_cr
-cal_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notified_amounts.csv")
-forecast = pd.DataFrame()
-if os.path.exists(cal_path):
-    cal = pd.read_csv(cal_path, dtype={"isin": str})
-    cal["auction_date"] = pd.to_datetime(cal["auction_date"]).astype("datetime64[ns]")
-    cal["maturity_date"] = pd.to_datetime(cal["maturity_date"], errors="coerce")
-    days = cal["tenor"].astype(str).str.extract(r"(\d+)\s*days")[0].astype(float)
-    cal["rem_yrs"] = np.where(cal["maturity_date"].notna(),
-                              (cal["maturity_date"] - cal["auction_date"]).dt.days / 365.25, days / 365)
-
-    def band(r):
-        return "0-3y" if r < 3 else "3-7y" if r < 7 else "7-12y" if r < 12 else "12y+"
-
-    hist = av.copy()
-    hist["auction_date"] = pd.to_datetime(hist["auction_date"])
-    since = hist["auction_date"].max() - pd.Timedelta(days=900)          # roughly the last 2.5 years
-    bonds_hist = hist[(hist["type"] == "Bond") & hist["cutoff_vs_curve_bp"].notna() & (hist["auction_date"] >= since)].copy()
-    bonds_hist["band"] = bonds_hist["rem_yrs"].map(band)
-    bq = bonds_hist.groupby("band")["cutoff_vs_curve_bp"].quantile([.25, .5, .75]).unstack()
-
-    # bills: change in cut-off between consecutive auctions of the same tenor
-    bills_hist = hist[hist["type"] == "Bill"].sort_values("auction_date").copy()
-    bills_hist["chg_bp"] = bills_hist.groupby("bucket")["cut_off_yield"].diff() * 100
-    bill_q = bills_hist[bills_hist["auction_date"] >= since]["chg_bp"].quantile([.25, .5, .75])
-    last_bill = bills_hist.groupby("bucket").tail(1).set_index("bucket")
-
-    cs = c.sort_values("curve_date")
-    mk_all = b[["ISIN", "Date", "Yield"]].sort_values("Date")
-    rows = []
-    for _, r in cal.iterrows():
-        before = cs[cs["curve_date"] < r["auction_date"]]
-        cv = before.iloc[-1] if len(before) else cs.iloc[-1]
-        out = dict(auction_date=r["auction_date"].date(), type=r["type"], tenor=r["tenor"], isin=r.get("isin"),
-                   rem_yrs=round(float(r["rem_yrs"]), 2), notified_cr=r["notified_cr"], curve_date=cv["curve_date"].date(),
-                   curve_yield=np.nan, same_isin_mkt_yield=np.nan, low=np.nan, central=np.nan, high=np.nan,
-                   method="")
-        if isinstance(r.get("isin"), str):
-            m_isin = mk_all[(mk_all["ISIN"] == r["isin"]) & (mk_all["Date"] < r["auction_date"])]
-            if len(m_isin):
-                out["same_isin_mkt_yield"] = float(m_isin.iloc[-1]["Yield"])
-        if r["type"] == "Bond":
-            cy = float(ns_yield(r["rem_yrs"], cv["beta0"], cv["beta1"], cv["beta2"], cv["lam"]))
-            q = bq.loc[band(r["rem_yrs"])]
-            out.update(curve_yield=round(cy, 4), low=round(cy + q[.25] / 100, 4), central=round(cy + q[.5] / 100, 4),
-                       high=round(cy + q[.75] / 100, 4), method="curve + past spread (same maturity band)")
-        elif r["type"] == "Bill":
-            key = re.sub(r"\s+", " ", str(r["tenor"]).strip())
-            if key in last_bill.index:
-                lc = float(last_bill.loc[key, "cut_off_yield"])
-                out.update(low=round(lc + bill_q[.25] / 100, 4), central=round(lc + bill_q[.5] / 100, 4),
-                           high=round(lc + bill_q[.75] / 100, 4), method=f"last {key} cut-off + typical change")
-        else:
-            out["method"] = "floating rate: no forecast"
-        rows.append(out)
-    forecast = pd.DataFrame(rows)
-
-    # attach the actual result once the auction has happened (results are listed by settlement date)
-    act = av.copy()
-    act["auction_date"] = pd.to_datetime(act["auction_date"])
-    forecast["actual_cutoff"] = np.nan
-    forecast["accepted_cr"] = np.nan
-    for i, r in forecast.iterrows():
-        d0 = pd.Timestamp(r["auction_date"])
-        win = act[(act["auction_date"] >= d0) & (act["auction_date"] <= d0 + pd.Timedelta(days=3))]
-        if isinstance(r["isin"], str):
-            hit = win[win["isin"] == r["isin"]]
-        else:
-            hit = win[win["bucket"] == re.sub(r"\s+", " ", str(r["tenor"]).strip())]
-        if len(hit):
-            forecast.loc[i, "actual_cutoff"] = hit.iloc[0]["cut_off_yield"]
-            forecast.loc[i, "accepted_cr"] = hit.iloc[0]["face_value_accepted"]
-    forecast["miss_bp"] = ((forecast["actual_cutoff"] - forecast["central"]) * 100).round(1)
-    print(f"auction_forecast: {len(forecast)} rows")
-else:
-    print("notified_amounts.csv not found - skipping auction forecasts")
-
 # ---------------------------------------------------------------- write
 curve.to_sql("curve_daily", engine, schema=None if engine.dialect.name == "sqlite" else "public",
              if_exists="replace", index=False, chunksize=1000, method="multi")
 av.to_sql("auction_vs_curve", engine, schema=None if engine.dialect.name == "sqlite" else "public",
           if_exists="replace", index=False, chunksize=1000, method="multi")
-if not forecast.empty:
-    forecast.to_sql("auction_forecast", engine, schema=None if engine.dialect.name == "sqlite" else "public",
-                    if_exists="replace", index=False, method="multi")
 rich_cheap.to_sql("bond_rich_cheap", engine, schema=None if engine.dialect.name == "sqlite" else "public",
                   if_exists="replace", index=False, chunksize=2000, method="multi")
 print(f"curve_daily: {len(curve)} days | auction_vs_curve: {len(av)} | bond_rich_cheap: {len(rich_cheap)}")
