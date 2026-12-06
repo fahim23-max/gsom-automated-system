@@ -161,20 +161,23 @@ def cells_of(tr):
     return [c.get_text(" ", strip=True) for c in tr.find_all("td")]
 
 
+def _all_tables(html):
+    return BeautifulSoup(html, "html.parser").find_all("table")
+
+
 def parse_call_money(html, default_date=None):
-    table = BeautifulSoup(html, "html.parser").find("table")
-    rows, cur = [], default_date
-    if not table:
-        return rows
-    for tr in table.find_all("tr"):
-        c = cells_of(tr)
-        if len(c) == 1 and DATE_HDR.match(c[0]):
-            cur = parse_text_date(c[0])
-            continue
-        if len(c) >= 7 and cur and c[0]:
-            rows.append({"d": cur, "product": c[0], "maturity": c[1], "amount": to_float(c[2]),
-                         "high": to_float(c[3]), "low": to_float(c[4]), "avg": to_float(c[5]),
-                         "deals": to_int(c[6])})
+    rows = []
+    for table in _all_tables(html):
+        cur = default_date
+        for tr in table.find_all("tr"):
+            c = cells_of(tr)
+            if len(c) == 1 and DATE_HDR.match(c[0]):
+                cur = parse_text_date(c[0])
+                continue
+            if len(c) >= 7 and cur and c[0] and to_float(c[2]) is not None:
+                rows.append({"d": cur, "product": c[0], "maturity": c[1], "amount": to_float(c[2]),
+                             "high": to_float(c[3]), "low": to_float(c[4]), "avg": to_float(c[5]),
+                             "deals": to_int(c[6])})
     return rows
 
 
@@ -191,39 +194,34 @@ def parse_ref_rate(html, default_date=None):
             if len(c) == 1 and DATE_HDR.match(c[0]):
                 cur = parse_text_date(c[0])
                 continue
-            if len(c) >= 4 and cur and c[0]:
+            if len(c) >= 4 and cur and c[0] and to_float(c[2]) is not None:
                 rows.append({"d": cur, "rate_type": rate_type, "product": c[0],
                              "amount": to_float(c[1]), "rate": to_float(c[2]), "deals": to_int(c[3])})
     return rows
 
 
 def parse_repo(html, default_date=None):
-    table = BeautifulSoup(html, "html.parser").find("table")
     rows = []
-    if not table:
-        return rows
-    for tr in table.find_all("tr"):
-        c = cells_of(tr)
-        if len(c) >= 6 and SLASH_DATE.match(c[0]):
-            nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", c[4])]
-            rows.append({"d": parse_slash_date(c[0]), "trans": to_int(c[1]), "amount": to_float(c[2]),
-                         "tenor": c[3], "rate_range": c[4],
-                         "rate_low": min(nums) if nums else None, "rate_high": max(nums) if nums else None,
-                         "wa": to_float(c[5])})
+    for table in _all_tables(html):
+        for tr in table.find_all("tr"):
+            c = cells_of(tr)
+            if len(c) >= 6 and SLASH_DATE.match(c[0]):
+                nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", c[4])]
+                rows.append({"d": parse_slash_date(c[0]), "trans": to_int(c[1]), "amount": to_float(c[2]),
+                             "tenor": c[3], "rate_range": c[4],
+                             "rate_low": min(nums) if nums else None, "rate_high": max(nums) if nums else None,
+                             "wa": to_float(c[5])})
     return rows
 
 
 def parse_fx_spot(html, default_date=None):
-    soup = BeautifulSoup(html, "html.parser")
-    table = soup.find(id="sortableTable") or soup.find("table")
     rows = []
-    if not table:
-        return rows
-    for tr in table.find_all("tr"):
-        c = cells_of(tr)
-        if len(c) >= 6 and SLASH_DATE.match(c[0]):
-            rows.append({"d": parse_slash_date(c[0]), "deals": to_int(c[1]), "volume": to_float(c[2]),
-                         "high": to_float(c[3]), "low": to_float(c[4]), "war": to_float(c[5])})
+    for table in _all_tables(html):
+        for tr in table.find_all("tr"):
+            c = cells_of(tr)
+            if len(c) >= 6 and SLASH_DATE.match(c[0]):
+                rows.append({"d": parse_slash_date(c[0]), "deals": to_int(c[1]), "volume": to_float(c[2]),
+                             "high": to_float(c[3]), "low": to_float(c[4]), "war": to_float(c[5])})
     return rows
 
 
@@ -240,9 +238,14 @@ def settle(page):
     page.wait_for_timeout(1000)
 
 
-def open_default(page, key):
+def open_default(page, key, extra_wait_ms=0):
     page.goto(PAGES[key], timeout=60000, wait_until="domcontentloaded")
     settle(page)
+    try:   # the tables are filled in by the page after it loads, so wait for the real one
+        page.wait_for_selector("#sortableTable" if key == "fx_spot" else "table", timeout=20000)
+    except Exception:
+        pass
+    page.wait_for_timeout(1500 + extra_wait_ms)
     return page.content()
 
 
@@ -306,19 +309,66 @@ def new_browser(p):
 
 
 # ---------------------------------------------------------------- modes
-def run_latest(page, keys):
-    total = 0
-    for key in keys:
+BLOCK_WORDS = ["access denied", "forbidden", "captcha", "too many requests", "just a moment",
+               "attention required", "temporarily blocked", "rate limit"]
+
+
+def looks_blocked(html):
+    low = (html or "").lower()
+    return any(w in low for w in BLOCK_WORDS)
+
+
+def diagnose(html):
+    soup = BeautifulSoup(html or "", "html.parser")
+    body = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+    title = soup.title.get_text(strip=True) if soup.title else None
+    return (f"html={len(html or '')} chars | tables={len(soup.find_all('table'))} | title={title!r} | "
+            f"blocked-looking={looks_blocked(html)} | page text starts: {body[:150]!r}")
+
+
+def make_snapshot_saver(limit=4):
+    count = [0]
+
+    def save(page, html, label):
+        if count[0] >= limit:
+            return
         try:
-            rows = PARSERS[key](open_default(page, key))
+            os.makedirs(DEBUG_DIR, exist_ok=True)
+            with open(f"{DEBUG_DIR}/{label}.html", "w", encoding="utf-8") as f:
+                f.write(html or page.content())
+            page.screenshot(path=f"{DEBUG_DIR}/{label}.png", full_page=True)
+            count[0] += 1
+            print(f"  saved {DEBUG_DIR}/{label}.html/.png", flush=True)
+        except Exception as e:
+            print(f"  (could not save snapshot: {e})", flush=True)
+    return save
+
+
+def run_latest(page, keys):
+    total, empties = 0, []
+    save_snapshot = make_snapshot_saver()
+    for key in keys:
+        rows, html = [], ""
+        for attempt in (1, 2):                      # second try waits longer, in case the table loads late
+            try:
+                html = open_default(page, key, extra_wait_ms=0 if attempt == 1 else 6000)
+                rows = PARSERS[key](html)
+                if rows:
+                    break
+            except Exception as e:
+                print(f"[{key}] ERROR (attempt {attempt}): {str(e).splitlines()[0][:200]}", flush=True)
+        if rows:
             upsert(key, rows)
             dates = sorted({r["d"] for r in rows})
-            print(f"[{key}] {len(rows)} rows" + (f" ({dates[0]} .. {dates[-1]})" if dates else " (EMPTY)"), flush=True)
+            print(f"[{key}] {len(rows)} rows ({dates[0]} .. {dates[-1]})", flush=True)
             total += len(rows)
-        except Exception as e:
-            print(f"[{key}] ERROR: {e}", flush=True)
-    if total == 0:
-        print("ERROR: nothing scraped from any page - marking the run as FAILED.", flush=True)
+        else:
+            empties.append(key)
+            print(f"[{key}] 0 rows (EMPTY) | {diagnose(html)}", flush=True)
+            save_snapshot(page, html, f"empty_{key}")
+    if total == 0 or empties:
+        print(f"ERROR: no rows from: {', '.join(empties)} - marking the run as FAILED "
+              f"(see the debug files attached to the run).", flush=True)
         sys.exit(1)
 
 
