@@ -1255,7 +1255,30 @@ try:
                 bills = hist[hist["type"] == "Bill"].sort_values("auction_date").copy()
                 bills["chg"] = bills.groupby("bucket")["cut_off_yield"].diff() * 100
                 bill_q = bills[bills["auction_date"] >= since]["chg"].quantile([.25, .5, .75])
-                last_bill = bills.groupby("bucket").tail(1).set_index("bucket")
+                bills["auc_day"] = bills["auction_date"] - pd.Timedelta(days=1)   # results are listed by settlement date
+
+                # Overnight call money (public.call_money): bill cut-offs move about 0.6 bp per 1 bp change in
+                # the call rate since the previous auction of the same tenor. Fitted here on all stored history.
+                try:
+                    cmh = load_curve_sql("SELECT data_date, rate_avg FROM public.call_money "
+                                         "WHERE product = 'Overnight' ORDER BY data_date")
+                    cmh["data_date"] = pd.to_datetime(cmh["data_date"])
+                except Exception:
+                    cmh = pd.DataFrame(columns=["data_date", "rate_avg"])
+
+                def call_rate_before(day):
+                    x = cmh[cmh["data_date"] < day]
+                    return float(x["rate_avg"].iloc[-1]) if len(x) else np.nan
+
+                bill_model = None
+                if len(cmh) >= 20:
+                    bills["cm"] = [call_rate_before(d) for d in bills["auc_day"]]
+                    bills["cm_chg"] = bills.groupby("bucket")["cm"].diff() * 100
+                    fit_df = bills.dropna(subset=["cm_chg", "chg"])
+                    if len(fit_df) >= 30:
+                        slope, intercept = np.polyfit(fit_df["cm_chg"], fit_df["chg"], 1)
+                        resid = fit_df["chg"] - (intercept + slope * fit_df["cm_chg"])
+                        bill_model = dict(a=intercept, b=slope, q25=resid.quantile(.25), q75=resid.quantile(.75), n=len(fit_df))
                 mkt_now = load_snapshot("daily_securities", latest_sec_date)
                 mkt_now = (mkt_now.drop_duplicates("ISIN").set_index("ISIN")["Market Yield"]
                            .astype(str).str.replace("%", "", regex=False).pipe(pd.to_numeric, errors="coerce")
@@ -1268,14 +1291,24 @@ try:
                     o = dict(auction_date=r["auction_date"], type=r["type"], tenor=r["tenor"], isin=r["isin"],
                              rem_yrs=r["rem_yrs"], notified_cr=r["notified_cr"], curve_yield=np.nan,
                              same_isin_mkt_yield=mkt_now.get(r["isin"], np.nan) if isinstance(r["isin"], str) else np.nan,
-                             low=np.nan, central=np.nan, high=np.nan, actual_cutoff=np.nan, accepted_cr=np.nan)
+                             low=np.nan, central=np.nan, high=np.nan, actual_cutoff=np.nan, accepted_cr=np.nan,
+                             call_chg_bp=np.nan)
                     if r["type"] == "Bond" and pd.notna(r["rem_yrs"]) and band(r["rem_yrs"]) in bq.index:
                         cy = float(ns_curve(r["rem_yrs"], cv))
                         q = bq.loc[band(r["rem_yrs"])]
                         o.update(curve_yield=cy, low=cy + q[.25] / 100, central=cy + q[.5] / 100, high=cy + q[.75] / 100)
-                    elif r["type"] == "Bill" and str(r["tenor"]) in last_bill.index:
-                        lc = float(last_bill.loc[str(r["tenor"]), "cut_off_yield"])
-                        o.update(low=lc + bill_q[.25] / 100, central=lc + bill_q[.5] / 100, high=lc + bill_q[.75] / 100)
+                    elif r["type"] == "Bill":
+                        prev = bills[(bills["bucket"] == str(r["tenor"])) & (bills["auc_day"] < r["auction_date"])]
+                        if len(prev):
+                            p = prev.iloc[-1]
+                            lc = float(p["cut_off_yield"])
+                            cm_chg = (call_rate_before(r["auction_date"]) - call_rate_before(p["auc_day"])) * 100
+                            o["call_chg_bp"] = cm_chg
+                            if bill_model is not None and pd.notna(cm_chg):
+                                c = lc + (bill_model["a"] + bill_model["b"] * cm_chg) / 100
+                                o.update(central=c, low=c + bill_model["q25"] / 100, high=c + bill_model["q75"] / 100)
+                            else:
+                                o.update(low=lc + bill_q[.25] / 100, central=lc + bill_q[.5] / 100, high=lc + bill_q[.75] / 100)
                     win = hist[(hist["auction_date"] >= r["auction_date"]) & (hist["auction_date"] <= r["auction_date"] + pd.Timedelta(days=3))]
                     hit = win[win["isin"] == r["isin"]] if isinstance(r["isin"], str) else win[win["bucket"] == str(r["tenor"])]
                     if len(hit):
@@ -1287,16 +1320,20 @@ try:
                 today = pd.Timestamp.now(tz="Asia/Dhaka").tz_localize(None).normalize()
                 up, done = fc[fc["auction_date"] >= today], fc[fc["auction_date"] < today]
                 st.caption("Low / Central / High: half of past auctions at a similar remaining maturity cleared between Low and High. "
-                           "Bonds: latest curve before the auction + past auction spreads. Bills: last cut-off of that tenor + typical change. "
+                           "Bonds: latest curve before the auction + past auction spreads. "
+                           + (f"Bills: last cut-off of that tenor + {bill_model['b']:.2f} × change in the overnight call rate since that "
+                              f"auction (fitted on {bill_model['n']} bill auctions). " if bill_model is not None
+                              else "Bills: last cut-off of that tenor + typical change. ")
+                           + 
                            "Pay-as-bid: bids near Low pay most but are often cut; near High are usually accepted. FRTBs have no forecast.")
 
                 def fc_table(df, with_actual=False):
                     t = df.copy()
                     t["auction_date"] = t["auction_date"].dt.strftime("%d %b %Y")
                     cols = ["auction_date", "type", "tenor", "isin", "rem_yrs", "notified_cr", "curve_yield",
-                            "same_isin_mkt_yield", "low", "central", "high"]
+                            "same_isin_mkt_yield", "call_chg_bp", "low", "central", "high"]
                     names = ["Auction Date", "Type", "Tenor", "ISIN", "Rem. Yrs", "Notified (Cr)", "Curve %",
-                             "Same Bond Mkt %", "Low %", "Central %", "High %"]
+                             "Same Bond Mkt %", "Call Rate Chg (bp)", "Low %", "Central %", "High %"]
                     if with_actual:
                         cols += ["actual_cutoff", "accepted_cr", "miss_bp"]
                         names += ["Actual Cut-off %", "Accepted (Cr)", "Miss vs Central (bp)"]
@@ -1305,7 +1342,8 @@ try:
                     t = t.astype(object).where(t.notna(), "-")
                     pct = {n: "{:.2f}%" for n in names if n.endswith("%")}
                     return render_centered_html_table(t, format_dict=pct | {"Rem. Yrs": "{:.2f}", "Notified (Cr)": "{:,.0f}",
-                                                                          "Accepted (Cr)": "{:,.0f}", "Miss vs Central (bp)": "{:+.1f}"})
+                                                                          "Accepted (Cr)": "{:,.0f}", "Miss vs Central (bp)": "{:+.1f}",
+                                                                          "Call Rate Chg (bp)": "{:+.0f}"})
 
                 st.markdown("#### 🗓️ Upcoming auctions")
                 if up.empty:
@@ -1326,4 +1364,4 @@ try:
 
 except Exception as e:
     st.error("🚨 An unhandled exception occurred in the app:")
-    st.code(traceback.format_exc())
+    st.code(traceback.format_exc())
