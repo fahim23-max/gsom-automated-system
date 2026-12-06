@@ -3,6 +3,7 @@ import io
 from datetime import timedelta
 import traceback
 
+import numpy as np
 import streamlit as st
 import pandas as pd
 from sqlalchemy import create_engine, text
@@ -168,10 +169,10 @@ try:
     def render_centered_html_table(df, format_dict=None):
         if df.empty:
             return "<p style='text-align:center; color:#64748b; margin-top:8px;'>No data available.</p>"
-        
+
         display_df = df.copy()
         html = ['<div class="table-container-card"><table class="custom-data-table">']
-        
+
         if isinstance(display_df.columns, pd.MultiIndex):
             html.append('<thead><tr>')
             html.append('<th rowspan="2" style="vertical-align: middle;">Month Year</th>')
@@ -312,7 +313,7 @@ try:
         snapshot = df.drop_duplicates(subset=["ISIN"], keep="first").copy()
         base_dt = pd.to_datetime(base_date_str, errors="coerce")
         mat_dt = pd.to_datetime(snapshot["Maturity/ Expiry Date"], format="mixed", errors="coerce")
-        
+
         mask = (mat_dt >= base_dt) & (mat_dt <= base_dt + pd.Timedelta(days=days))
         maturing = snapshot[mask].copy()
 
@@ -325,7 +326,7 @@ try:
 
         maturing["_mat_sort"] = pd.to_datetime(maturing["Maturity/ Expiry Date"], format="mixed", errors="coerce")
         maturing = maturing.sort_values(by="_mat_sort", ascending=True).drop(columns=["_mat_sort"])
-        
+
         if "Market Yield" in maturing.columns:
             maturing["Market Yield"] = maturing["Market Yield"].astype(str).apply(lambda x: x if "%" in x else (f"{float(x):.2f}%" if x.replace(".", "", 1).isdigit() else x))
 
@@ -337,14 +338,14 @@ try:
                 maturing["Coupon Rate"] = "-"
 
             preferred_cols = [
-                "ISIN", "Securities Name", "Issue Date", 
-                "Maturity/ Expiry Date", "Coupon Rate", "Market Yield", 
+                "ISIN", "Securities Name", "Issue Date",
+                "Maturity/ Expiry Date", "Coupon Rate", "Market Yield",
                 "Outstanding (BDT Cr)"
             ]
         else:
             preferred_cols = [
-                "ISIN", "Securities Name", "Issue Date", 
-                "Maturity/ Expiry Date", "Market Yield", 
+                "ISIN", "Securities Name", "Issue Date",
+                "Maturity/ Expiry Date", "Market Yield",
                 "Outstanding (BDT Cr)"
             ]
 
@@ -368,7 +369,7 @@ try:
 
         bins = [-float('inf'), 0, 30, 91, 182, 365, 730, 1825, 3650, float('inf')]
         labels = ["Overdue", "1-30 Days", "31-91 Days", "92-182 Days", "183-365 Days", "1-2 Years", "2-5 Years", "5-10 Years", "Over 10 Years"]
-        
+
         snapshot["Bucket"] = pd.cut(snapshot["Days_To_Mat"], bins=bins, labels=labels)
         ladder = snapshot.groupby("Bucket", observed=False).agg(
             Count=("ISIN", "nunique"),
@@ -378,130 +379,168 @@ try:
         ladder.columns = ["Time Bucket", "Active ISINs", "Outstanding (BDT Cr)"]
         return ladder
 
-    # --- MONTHLY LEDGER COMPUTATION (WITH HISTORICAL MATURITY DETECTION) ---
-    def calculate_monthly_metrics(df, start_d=None, end_d=None):
+    # ==========================================================================
+    # --- MONTHLY LEDGER (NEW / REISSUED / SETTLED) - CORRECTED LOGIC ---
+    #
+    # Fixes vs the previous version:
+    #   1. Outstanding = 0 rows (scrape glitches / first day of a new ISIN) are ignored, so the
+    #      amount returning the next day is no longer a "reissue" AND a new issue (double count).
+    #   2. A new ISIN often shows only part of its amount on the first day; the top-up in the
+    #      first days belongs to the initial issue, not to a reissue.
+    #   3. "Newly Issued" uses the full initial amount, not the partial first-day amount.
+    #   4. A dip that recovers (small buyback etc.) is not a reissue: only increases above the
+    #      previous highest outstanding count.
+    #   5. Treasury bills are never reissued (is_bill=True -> Reissued is always 0).
+    #   6. The ledger and the drill-down share one event builder, so they always agree.
+    # ==========================================================================
+    INITIAL_WINDOW_DAYS = 5   # days after a new ISIN first appears in which top-ups = initial issue
+
+    def _wa_yield(amounts, yields, groups):
+        """Amount-weighted yield per group, ignoring rows with a missing (0) yield."""
+        valid = yields > 0
+        num = (amounts[valid] * yields[valid]).groupby(groups[valid]).sum()
+        den = amounts[valid].groupby(groups[valid]).sum()
+        return (num / den).reindex(amounts.groupby(groups).sum().index).fillna(0)
+
+    def build_ledger_events(df, is_bill=False):
+        """Cleaned frame (only rows with outstanding > 0) with the event columns used by the
+        monthly ledger and the drill-down:
+            Is_New_Issue  - ISIN was issued inside the loaded window
+            Initial_Amt   - set on rows that belong to a new ISIN's initial issue
+            Reissue_Amt   - increase above the previous highest outstanding
+        is_bill=True: bills are never reissued, so Reissue_Amt is always 0 and every increase in
+        a bill's outstanding (however late) belongs to its single initial issue.
+        """
+        t = df.copy()
+        t["Amt_Cr"] = pd.to_numeric(
+            t["Outstanding BDT (in Mill)"].astype(str).str.replace(",", "", regex=False), errors="coerce"
+        ) / 10.0
+        t["Yield_Val"] = pd.to_numeric(
+            t["Market Yield"].astype(str).str.replace("%", "", regex=False).str.strip(), errors="coerce"
+        ).fillna(0)
+        t["Data_Dt"] = pd.to_datetime(t["Data_Date"], errors="coerce").dt.normalize()
+        t["Issue_Dt"] = (pd.to_datetime(t["Issue Date"], format="mixed", errors="coerce").dt.normalize()
+                         if "Issue Date" in t.columns else pd.NaT)
+        t["Mat_Dt"] = (pd.to_datetime(t["Maturity/ Expiry Date"], format="mixed", errors="coerce").dt.normalize()
+                       if "Maturity/ Expiry Date" in t.columns else pd.NaT)
+
+        t = t.dropna(subset=["Data_Dt"])
+        t = t[t["Amt_Cr"] > 0].sort_values(["ISIN", "Data_Dt"]).copy()   # zero / missing rows are not observations
+        if t.empty:
+            return t
+
+        g = t.groupby("ISIN")
+        loaded_min = t["Data_Dt"].min()
+        t["First_Dt"] = g["Data_Dt"].transform("min")
+        t["Days_Since_First"] = (t["Data_Dt"] - t["First_Dt"]).dt.days
+        # new = issued inside the loaded window (works even if a gap in scraping delayed its first row)
+        t["Is_New_Issue"] = t["Issue_Dt"] >= (loaded_min - pd.Timedelta(days=1))
+
+        t["Prev_Max"] = g["Amt_Cr"].cummax().groupby(t["ISIN"]).shift(1)
+        t["Rise"] = (t["Amt_Cr"] - t["Prev_Max"]).clip(lower=0)
+        if is_bill:
+            in_initial = t["Is_New_Issue"]                      # whole life = the one and only issue
+            t["Reissue_Amt"] = 0.0                              # bills are never reissued
+        else:
+            in_initial = t["Is_New_Issue"] & (t["Days_Since_First"] <= INITIAL_WINDOW_DAYS)
+            t["Reissue_Amt"] = np.where(t["Prev_Max"].isna() | in_initial, 0.0, t["Rise"])
+        t["Initial_Amt"] = np.where(in_initial, t["Amt_Cr"], np.nan)
+        return t
+
+    def _new_issue_rows(t):
+        """One row per newly issued ISIN: issue date, yield on first day, amount = highest in the initial issue."""
+        w = t[t["Initial_Amt"].notna()]
+        if w.empty:
+            return w
+        first = w.sort_values("Data_Dt").drop_duplicates("ISIN", keep="first").copy()
+        first["Amt_Cr"] = first["ISIN"].map(w.groupby("ISIN")["Initial_Amt"].max())
+        return first
+
+    def calculate_monthly_metrics(df, start_d=None, end_d=None, is_bill=False):
         cols = ["Newly Issued", "New WA Yield", "Reissued", "Reissue WA Yield", "Settled"]
         if df.empty or "ISIN" not in df.columns or "Data_Date" not in df.columns:
             return pd.DataFrame(columns=cols)
 
-        temp_df = df.copy()
-        temp_df["Amt_Cr"] = pd.to_numeric(
-            temp_df["Outstanding BDT (in Mill)"].astype(str).str.replace(",", "", regex=False), errors="coerce"
-        ).fillna(0) / 10.0
+        t = build_ledger_events(df, is_bill=is_bill)
+        if t.empty:
+            return pd.DataFrame(columns=cols)
 
-        temp_df["Yield_Val"] = pd.to_numeric(
-            temp_df["Market Yield"].astype(str).str.replace("%", "", regex=False).str.strip(), errors="coerce"
-        ).fillna(0)
+        min_date = pd.to_datetime(start_d).normalize() if start_d else t["Data_Dt"].min()
+        max_date = pd.to_datetime(end_d).normalize() if end_d else t["Data_Dt"].max()
 
-        temp_df["Data_Dt"] = pd.to_datetime(temp_df["Data_Date"], errors="coerce").dt.normalize()
-        
-        issue_col = "Issue Date" if "Issue Date" in temp_df.columns else None
-        mat_col = "Maturity/ Expiry Date" if "Maturity/ Expiry Date" in temp_df.columns else None
-        
-        temp_df["Issue_Dt"] = pd.to_datetime(temp_df[issue_col], format="mixed", errors="coerce").dt.normalize() if issue_col else pd.NaT
-        temp_df["Mat_Dt"] = pd.to_datetime(temp_df[mat_col], format="mixed", errors="coerce").dt.normalize() if mat_col else pd.NaT
-        
-        min_date = pd.to_datetime(start_d).normalize() if start_d else temp_df["Data_Dt"].min()
-        max_date = pd.to_datetime(end_d).normalize() if end_d else temp_df["Data_Dt"].max()
-        
-        temp_df = temp_df.sort_values(by=["ISIN", "Data_Dt"])
+        # 1. NEWLY ISSUED
+        new = _new_issue_rows(t).dropna(subset=["Issue_Dt"])
+        new = new[(new["Issue_Dt"] >= min_date) & (new["Issue_Dt"] <= max_date)].copy()
+        new["Month"] = new["Issue_Dt"].dt.to_period("M")
+        newly_issued = new.groupby("Month")["Amt_Cr"].sum().rename("Newly Issued")
+        new_wa = (_wa_yield(new["Amt_Cr"], new["Yield_Val"], new["Month"]).rename("New WA Yield")
+                  if not new.empty else pd.Series(dtype=float, name="New WA Yield"))
 
-        # 1. NEWLY ISSUED & NEW WA YIELD
-        first_records = temp_df[temp_df["Amt_Cr"] > 0].drop_duplicates(subset=["ISIN"], keep="first").copy()
-        first_records = first_records.dropna(subset=["Issue_Dt"])
-        first_records = first_records[(first_records["Issue_Dt"] >= min_date) & (first_records["Issue_Dt"] <= max_date)]
-        first_records["Month"] = first_records["Issue_Dt"].dt.to_period("M")
-        
-        newly_issued = first_records.groupby("Month")["Amt_Cr"].sum().rename("Newly Issued")
-        newly_issued_yield_vol = (first_records["Amt_Cr"] * first_records["Yield_Val"]).groupby(first_records["Month"]).sum()
-        new_wa_yield = (newly_issued_yield_vol / newly_issued).fillna(0).rename("New WA Yield")
-
-        # 2. REISSUED & REISSUE WA YIELD
-        temp_df["Amt_Diff"] = temp_df.groupby("ISIN")["Amt_Cr"].diff()
-        reissues = temp_df[temp_df["Amt_Diff"] > 0].copy()
-        reissues = reissues.dropna(subset=["Data_Dt"])
-        reissues = reissues[(reissues["Data_Dt"] >= min_date) & (reissues["Data_Dt"] <= max_date)]
-        reissues["Month"] = reissues["Data_Dt"].dt.to_period("M")
-        
-        reissued = reissues.groupby("Month")["Amt_Diff"].sum().rename("Reissued")
-        reissued_yield_vol = (reissues["Amt_Diff"] * reissues["Yield_Val"]).groupby(reissues["Month"]).sum()
-        reissue_wa_yield = (reissued_yield_vol / reissued).fillna(0).rename("Reissue WA Yield")
+        # 2. REISSUED
+        re = t[(t["Reissue_Amt"] > 0) & (t["Data_Dt"] >= min_date) & (t["Data_Dt"] <= max_date)].copy()
+        re["Month"] = re["Data_Dt"].dt.to_period("M")
+        reissued = re.groupby("Month")["Reissue_Amt"].sum().rename("Reissued")
+        re_wa = (_wa_yield(re["Reissue_Amt"], re["Yield_Val"], re["Month"]).rename("Reissue WA Yield")
+                 if not re.empty else pd.Series(dtype=float, name="Reissue WA Yield"))
 
         # 3. SETTLED / MATURED
-        max_amt_per_isin = temp_df.groupby("ISIN")["Amt_Cr"].max().reset_index(name="Max_Amt")
-        unique_isins = temp_df.drop_duplicates(subset=["ISIN"], keep="last")[["ISIN", "Mat_Dt"]].merge(max_amt_per_isin, on="ISIN")
-        
-        settled_mask = (unique_isins["Mat_Dt"] >= min_date) & (unique_isins["Mat_Dt"] <= max_date)
-        settled_records = unique_isins[settled_mask].copy()
-
-        if not settled_records.empty:
-            settled_records["Month"] = settled_records["Mat_Dt"].dt.to_period("M")
-            settled = settled_records.groupby("Month")["Max_Amt"].sum().rename("Settled")
+        max_amt = t.groupby("ISIN")["Amt_Cr"].max().rename("Max_Amt")
+        last = t.drop_duplicates("ISIN", keep="last")[["ISIN", "Mat_Dt"]].merge(max_amt, on="ISIN")
+        last = last[(last["Mat_Dt"] >= min_date) & (last["Mat_Dt"] <= max_date)].copy()
+        if not last.empty:
+            last["Month"] = last["Mat_Dt"].dt.to_period("M")
+            settled = last.groupby("Month")["Max_Amt"].sum().rename("Settled")
         else:
             settled = pd.Series(dtype=float, name="Settled")
 
-        monthly = pd.concat([newly_issued, new_wa_yield, reissued, reissue_wa_yield, settled], axis=1).fillna(0)
-        
+        monthly = pd.concat([newly_issued, new_wa, reissued, re_wa, settled], axis=1).fillna(0)
         for c in cols:
             if c not in monthly.columns:
                 monthly[c] = 0.0
-                
-        start_p = min_date.to_period("M")
-        end_p = max_date.to_period("M")
-        all_months = pd.period_range(start=start_p, end=end_p, freq="M")
-        monthly = monthly.reindex(all_months, fill_value=0.0)
-        
-        return monthly[cols]
+
+        all_months = pd.period_range(start=min_date.to_period("M"), end=max_date.to_period("M"), freq="M")
+        return monthly.reindex(all_months, fill_value=0.0)[cols]
 
     # --- DRILL-DOWN INSTRUMENT EXTRACTOR ---
-    def get_monthly_drilldown_details(df, selected_month_period, event_type, instrument_label):
+    def get_monthly_drilldown_details(df, selected_month_period, event_type, instrument_label,
+                                      start_d=None, end_d=None):
         if df.empty or "ISIN" not in df.columns:
             return pd.DataFrame()
 
-        temp_df = df.copy()
-        temp_df["Amt_Cr"] = pd.to_numeric(
-            temp_df["Outstanding BDT (in Mill)"].astype(str).str.replace(",", "", regex=False), errors="coerce"
-        ).fillna(0) / 10.0
+        t = build_ledger_events(df, is_bill=(instrument_label == "Treasury Bills"))
+        if t.empty:
+            return pd.DataFrame()
+        min_date = pd.to_datetime(start_d).normalize() if start_d else t["Data_Dt"].min()
+        max_date = pd.to_datetime(end_d).normalize() if end_d else t["Data_Dt"].max()
 
-        temp_df["Data_Dt"] = pd.to_datetime(temp_df["Data_Date"], errors="coerce").dt.normalize()
-        
-        issue_col = "Issue Date" if "Issue Date" in temp_df.columns else None
-        mat_col = "Maturity/ Expiry Date" if "Maturity/ Expiry Date" in temp_df.columns else None
-        
-        temp_df["Issue_Dt"] = pd.to_datetime(temp_df[issue_col], format="mixed", errors="coerce").dt.normalize() if issue_col else pd.NaT
-        temp_df["Mat_Dt"] = pd.to_datetime(temp_df[mat_col], format="mixed", errors="coerce").dt.normalize() if mat_col else pd.NaT
-        
-        temp_df = temp_df.sort_values(by=["ISIN", "Data_Dt"])
-
-        coupon_col = next((c for c in temp_df.columns if "coupon" in c.lower() and "freq" not in c.lower() and "date" not in c.lower()), None)
-        rem_mat_col = next((c for c in temp_df.columns if "remaining" in c.lower()), "Remaining Maturity")
+        coupon_col = next((c for c in t.columns if "coupon" in c.lower() and "freq" not in c.lower() and "date" not in c.lower()), None)
+        rem_mat_col = next((c for c in t.columns if "remaining" in c.lower()), "Remaining Maturity")
 
         match = pd.DataFrame()
         if event_type == "Newly Issued":
-            first_records = temp_df[temp_df["Amt_Cr"] > 0].drop_duplicates(subset=["ISIN"], keep="first").copy()
-            first_records = first_records.dropna(subset=["Issue_Dt"])
-            match = first_records[first_records["Issue_Dt"].dt.to_period("M") == selected_month_period].copy()
+            new = _new_issue_rows(t).dropna(subset=["Issue_Dt"])
+            match = new[(new["Issue_Dt"].dt.to_period("M") == selected_month_period)
+                        & (new["Issue_Dt"] >= min_date) & (new["Issue_Dt"] <= max_date)].copy()
             if not match.empty:
                 match["Event Amount (BDT Cr)"] = match["Amt_Cr"]
                 match["Event Date"] = match["Issue_Dt"].dt.strftime("%Y-%m-%d")
                 match["Category"] = "New Issue"
 
         elif event_type == "Reissued":
-            temp_df["Amt_Diff"] = temp_df.groupby("ISIN")["Amt_Cr"].diff()
-            reissues = temp_df[temp_df["Amt_Diff"] > 0].copy()
-            reissues = reissues.dropna(subset=["Data_Dt"])
-            match = reissues[reissues["Data_Dt"].dt.to_period("M") == selected_month_period].copy()
+            re = t[(t["Reissue_Amt"] > 0) & (t["Data_Dt"].dt.to_period("M") == selected_month_period)
+                   & (t["Data_Dt"] >= min_date) & (t["Data_Dt"] <= max_date)]
+            match = re.copy()
             if not match.empty:
-                match["Event Amount (BDT Cr)"] = match["Amt_Diff"]
+                match["Event Amount (BDT Cr)"] = match["Reissue_Amt"]
                 match["Event Date"] = match["Data_Dt"].dt.strftime("%Y-%m-%d")
                 match["Category"] = "Reissue"
 
         elif event_type == "Settled":
-            max_amt_per_isin = temp_df.groupby("ISIN")["Amt_Cr"].max().reset_index(name="Max_Amt")
-            last_records = temp_df.drop_duplicates(subset=["ISIN"], keep="last").copy()
-            last_records = last_records.merge(max_amt_per_isin, on="ISIN")
-            past_mat = last_records.dropna(subset=["Mat_Dt"]).copy()
-            match = past_mat[past_mat["Mat_Dt"].dt.to_period("M") == selected_month_period].copy()
+            max_amt = t.groupby("ISIN")["Amt_Cr"].max().rename("Max_Amt")
+            last = t.drop_duplicates("ISIN", keep="last").merge(max_amt, on="ISIN")
+            last = last.dropna(subset=["Mat_Dt"])
+            match = last[(last["Mat_Dt"].dt.to_period("M") == selected_month_period)
+                         & (last["Mat_Dt"] >= min_date) & (last["Mat_Dt"] <= max_date)].copy()
             if not match.empty:
                 match["Event Amount (BDT Cr)"] = match["Max_Amt"]
                 match["Event Date"] = match["Mat_Dt"].dt.strftime("%Y-%m-%d")
@@ -509,15 +548,8 @@ try:
 
         if not match.empty:
             if instrument_label != "Treasury Bills":
-                if coupon_col and coupon_col in match.columns:
-                    match["Coupon Rate"] = match[coupon_col]
-                else:
-                    match["Coupon Rate"] = "-"
-                
-            if rem_mat_col and rem_mat_col in match.columns:
-                match["Remaining Maturity"] = match[rem_mat_col]
-            else:
-                match["Remaining Maturity"] = "-"
+                match["Coupon Rate"] = match[coupon_col] if coupon_col and coupon_col in match.columns else "-"
+            match["Remaining Maturity"] = match[rem_mat_col] if rem_mat_col and rem_mat_col in match.columns else "-"
 
         return match
 
@@ -607,14 +639,14 @@ try:
         # Active Holdings Raw View
         st.markdown("#### 📑 AVAILABLE SECURITIES IN THE MARKET")
         tab1, tab2 = st.tabs(["📉 Treasury Bills", "📈 Bonds & FRTBs"])
-        
+
         cols_to_strip_bills = ["id", "ID", "Id", "created_at", "Category", "Sl. No.", "sl. no.", "sl_no", "sl no"]
         cols_to_strip_bonds = ["id", "ID", "Id", "created_at", "Sl. No.", "sl. no.", "sl_no", "sl no"]
-        
+
         with tab1:
             if not df_latest_bills.empty:
                 disp_b = df_latest_bills.drop(columns=[c for c in cols_to_strip_bills if c in df_latest_bills.columns], errors="ignore").copy()
-                
+
                 if "Outstanding BDT (in Mill)" in disp_b.columns:
                     disp_b["Outstanding (BDT Cr)"] = pd.to_numeric(
                         disp_b["Outstanding BDT (in Mill)"].astype(str).str.replace(",", "", regex=False), errors="coerce"
@@ -642,11 +674,11 @@ try:
                 )
             else:
                 st.info("No T-Bill data available.")
-                
+
         with tab2:
             if not df_latest_secs.empty:
                 disp_s = df_latest_secs.drop(columns=[c for c in cols_to_strip_bonds if c in df_latest_secs.columns], errors="ignore").copy()
-                
+
                 if "Outstanding BDT (in Mill)" in disp_s.columns:
                     disp_s["Outstanding (BDT Cr)"] = pd.to_numeric(
                         disp_s["Outstanding BDT (in Mill)"].astype(str).str.replace(",", "", regex=False), errors="coerce"
@@ -740,8 +772,11 @@ try:
                 e_d = st.session_state["ana_end"]
 
                 with st.spinner("Computing monthly volume across selected history..."):
-                    df_ana_bills = load_historical_range("daily_bills", s_d, e_d)
-                    df_ana_secs = load_historical_range("daily_securities", s_d, e_d)
+                    # Load 10 extra days before the start date so a reissue on the first day of the
+                    # range can be compared with the day before it.
+                    buf_start = (pd.to_datetime(s_d) - pd.Timedelta(days=10)).date()
+                    df_ana_bills = load_historical_range("daily_bills", buf_start, e_d)
+                    df_ana_secs = load_historical_range("daily_securities", buf_start, e_d)
 
                     if not df_ana_secs.empty:
                         frtb_mask_ana = df_ana_secs.apply(lambda row: row.astype(str).str.contains('FRTB', case=False).any(), axis=1)
@@ -753,12 +788,12 @@ try:
 
                     sub_cols = ["Newly Issued", "New WA Yield", "Reissued", "Reissue WA Yield", "Settled"]
 
-                    bills_monthly = calculate_monthly_metrics(df_ana_bills, s_d, e_d)
+                    bills_monthly = calculate_monthly_metrics(df_ana_bills, s_d, e_d, is_bill=True)   # bills are never reissued
                     frtbs_monthly = calculate_monthly_metrics(df_ana_frtbs, s_d, e_d)
                     bonds_monthly = calculate_monthly_metrics(df_ana_bonds, s_d, e_d)
 
                     dfs_to_join = []
-                    
+
                     if not bills_monthly.empty:
                         b_df = bills_monthly.copy()
                         b_df.columns = pd.MultiIndex.from_product([["Treasury Bills"], sub_cols])
@@ -786,7 +821,7 @@ try:
                     combined_monthly = dfs_to_join[0]
                     for d in dfs_to_join[1:]:
                         combined_monthly = combined_monthly.join(d, how="outer")
-                    
+
                     combined_monthly = combined_monthly.fillna(0)
                     combined_monthly.sort_index(ascending=False, inplace=True)
 
@@ -814,7 +849,7 @@ try:
                                 inst_choice = st.selectbox("Select Instrument", ["Treasury Bills", "FRTBs", "Treasury Bonds"])
                             with c3:
                                 event_choice = st.selectbox("Select Event Type", ["Newly Issued", "Reissued", "Settled"])
-                            
+
                             search_drilldown = st.form_submit_button("🔍 Search Breakdown", type="primary")
 
                         if search_drilldown:
@@ -831,35 +866,35 @@ try:
                                 selected_idx = combined_display.index.tolist().index(d_month)
                                 selected_period = month_periods[selected_idx]
                                 target_df = df_ana_bills if d_inst == "Treasury Bills" else (df_ana_frtbs if d_inst == "FRTBs" else df_ana_bonds)
-                                
-                                details_df = get_monthly_drilldown_details(target_df, selected_period, d_event, d_inst)
+
+                                details_df = get_monthly_drilldown_details(target_df, selected_period, d_event, d_inst, s_d, e_d)
 
                                 if not details_df.empty:
                                     total_event_cr = details_df["Event Amount (BDT Cr)"].sum()
                                     st.success(f"**{d_inst}** | **{d_event}** in **{d_month}**: **৳ {total_event_cr:,.2f} Cr** across **{details_df['ISIN'].nunique()} ISINs**")
-                                    
+
                                     if d_inst == "Treasury Bills":
                                         preferred_cols = [
-                                            "ISIN", "Securities Name", "Category", "Event Date", 
-                                            "Event Amount (BDT Cr)", "Market Yield", 
-                                            "Remaining Maturity", "Issue Date", "Maturity/ Expiry Date", 
+                                            "ISIN", "Securities Name", "Category", "Event Date",
+                                            "Event Amount (BDT Cr)", "Market Yield",
+                                            "Remaining Maturity", "Issue Date", "Maturity/ Expiry Date",
                                             "Outstanding BDT (in Mill)"
                                         ]
                                     else:
                                         preferred_cols = [
-                                            "ISIN", "Securities Name", "Category", "Event Date", 
-                                            "Event Amount (BDT Cr)", "Market Yield", 
-                                            "Remaining Maturity", "Issue Date", "Maturity/ Expiry Date", 
+                                            "ISIN", "Securities Name", "Category", "Event Date",
+                                            "Event Amount (BDT Cr)", "Market Yield",
+                                            "Remaining Maturity", "Issue Date", "Maturity/ Expiry Date",
                                             "Outstanding BDT (in Mill)"
                                         ]
-                                        
+
                                     display_cols = [c for c in preferred_cols if c in details_df.columns]
-                                    
+
                                     st.markdown(
                                         render_centered_html_table(details_df[display_cols], format_dict={"Event Amount (BDT Cr)": "{:,.2f}"}),
                                         unsafe_allow_html=True
                                     )
-                                    
+
                                     st.download_button(
                                         f"⬇️ Download {d_month} {d_inst} {d_event} (Excel)",
                                         data=to_excel_bytes(details_df, f"{d_month}_{d_event}"),
