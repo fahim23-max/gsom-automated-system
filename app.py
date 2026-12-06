@@ -560,7 +560,7 @@ try:
         st.markdown("## 🏛️ GSOM Treasury")
         menu_selection = st.radio(
             "Go to Menu:",
-            ["📊 Latest Market Summary", "📈 Analytics & Gap Ladder", "📁 Historical Data Export"],
+            ["📊 Latest Market Summary", "📈 Analytics & Gap Ladder", "📉 Yield Curve & Auctions", "📁 Historical Data Export"],
             index=0
         )
         st.markdown("---")
@@ -960,6 +960,193 @@ try:
                         )
                     else:
                         st.info("No Bond/FRTB records found for this date range.")
+
+    # ==========================================
+    # --- 4. YIELD CURVE & AUCTIONS ---
+    # (tables written daily by build_curve.py in the "Scrape GSOM Data" workflow)
+    # ==========================================
+    elif menu_selection == "📉 Yield Curve & Auctions":
+        import altair as alt
+
+        st.markdown("""
+            <div style="margin-bottom: 1.25rem;">
+                <h2 style="margin-bottom: 0;">📉 Government Yield Curve &amp; Auction Analysis</h2>
+                <p style="color:#64748b; font-size:1rem; margin-top:0.25rem;">
+                    Fitted curve from fixed-rate Treasury Bonds, each bond's spread to the curve,
+                    and auction cut-offs against the curve on the day before.
+                </p>
+            </div>
+        """, unsafe_allow_html=True)
+
+        TCOLS = ["y_0_5", "y_1", "y_2", "y_3", "y_5", "y_7", "y_10", "y_15", "y_20"]
+        tenor_label = lambda c: c.replace("y_", "").replace("_", ".") + "Y"
+
+        @st.cache_data(ttl=600)
+        def load_curve_sql(sql, params=None):
+            return pd.read_sql(text(sql), engine, params=params or {})
+
+        def ns_curve(t, r):
+            x = np.asarray(t, float) / r["lam"]
+            f1 = (1 - np.exp(-x)) / x
+            return r["beta0"] + r["beta1"] * f1 + r["beta2"] * (f1 - np.exp(-x))
+
+        try:
+            curve = load_curve_sql("SELECT * FROM public.curve_daily ORDER BY curve_date")
+        except Exception:
+            curve = pd.DataFrame()
+        if curve.empty:
+            st.info("The curve tables are not built yet. Run the 'Scrape GSOM Data' workflow once in GitHub Actions.")
+            st.stop()
+
+        curve["curve_date"] = pd.to_datetime(curve["curve_date"])
+        latest = curve.iloc[-1]
+        month_ago = curve[curve["curve_date"] <= latest["curve_date"] - pd.Timedelta(days=30)]
+
+        st.caption(f"Latest curve: **{latest['curve_date']:%d %b %Y}** · {int(latest['n_bonds'])} bonds · "
+                   f"average fit error {latest['rmse_bp']:.0f} bp")
+        cards = st.columns(5, gap="medium")
+        for col, (lab, c) in zip(cards, [("2 Year", "y_2"), ("5 Year", "y_5"), ("10 Year", "y_10"), ("20 Year", "y_20")]):
+            delta = f"{(latest[c] - month_ago.iloc[-1][c]) * 100:+.0f} bp vs 1M" if len(month_ago) else "—"
+            col.markdown(f"""
+                <div class="custom-metric-card bond-card">
+                    <div class="custom-metric-label">{lab}</div>
+                    <div class="custom-metric-value">{latest[c]:.2f}%</div>
+                    <div class="custom-metric-delta">{delta}</div>
+                </div>""", unsafe_allow_html=True)
+        cards[4].markdown(f"""
+            <div class="custom-metric-card">
+                <div class="custom-metric-label">2Y–10Y Slope</div>
+                <div class="custom-metric-value">{latest['slope_2s10s_bp']:.0f} bp</div>
+                <div class="custom-metric-delta">10Y minus 2Y</div>
+            </div>""", unsafe_allow_html=True)
+
+        yc_tab1, yc_tab2, yc_tab3 = st.tabs(["📉 Yield Curve", "⚖️ Bond Rich / Cheap", "🏦 Auctions vs Curve"])
+
+        # TAB 1: CURVE
+        with yc_tab1:
+            c1, c2 = st.columns(2, gap="large")
+            with c1:
+                st.markdown("#### Curve shape")
+                back = {"1 week ago": 7, "1 month ago": 30, "3 months ago": 91, "6 months ago": 182, "1 year ago": 365}
+                pick = st.multiselect("Compare with", list(back), default=["1 month ago", "3 months ago"])
+                grid = np.linspace(0.25, 20, 80)
+                lines = [pd.DataFrame({"Years": grid, "Yield": ns_curve(grid, latest),
+                                       "Curve": f"Latest ({latest['curve_date']:%d %b %Y})"})]
+                for p in pick:
+                    old = curve[curve["curve_date"] <= latest["curve_date"] - pd.Timedelta(days=back[p])]
+                    if len(old):
+                        r = old.iloc[-1]
+                        lines.append(pd.DataFrame({"Years": grid, "Yield": ns_curve(grid, r),
+                                                   "Curve": f"{p} ({r['curve_date']:%d %b %Y})"}))
+                st.altair_chart(alt.Chart(pd.concat(lines)).mark_line(strokeWidth=2.5).encode(
+                    x=alt.X("Years:Q", title="Remaining maturity (years)"),
+                    y=alt.Y("Yield:Q", title="Yield %", scale=alt.Scale(zero=False)),
+                    color=alt.Color("Curve:N", legend=alt.Legend(orient="bottom", title=None, columns=1, labelLimit=400)),
+                    tooltip=["Curve", alt.Tooltip("Years:Q", format=".1f"), alt.Tooltip("Yield:Q", format=".3f")],
+                ).properties(height=380), width="stretch")
+            with c2:
+                st.markdown("#### Tenor history")
+                sel = st.multiselect("Tenors", TCOLS, default=["y_2", "y_5", "y_10", "y_20"], format_func=tenor_label)
+                h = curve.melt(id_vars="curve_date", value_vars=sel, var_name="Tenor", value_name="Yield")
+                h["Tenor"] = h["Tenor"].map(tenor_label)
+                st.altair_chart(alt.Chart(h).mark_line().encode(
+                    x=alt.X("curve_date:T", title=None),
+                    y=alt.Y("Yield:Q", title="Yield %", scale=alt.Scale(zero=False)),
+                    color=alt.Color("Tenor:N", sort=[tenor_label(c) for c in TCOLS], legend=alt.Legend(orient="bottom", title=None)),
+                    tooltip=[alt.Tooltip("curve_date:T", title="Date"), "Tenor", alt.Tooltip("Yield:Q", format=".3f")],
+                ).properties(height=380), width="stretch")
+
+            ct = curve.tail(30).iloc[::-1][["curve_date"] + TCOLS + ["slope_2s10s_bp", "rmse_bp", "n_bonds"]].copy()
+            ct["curve_date"] = ct["curve_date"].dt.strftime("%Y-%m-%d")
+            ct.columns = ["Date"] + [tenor_label(c) for c in TCOLS] + ["2Y–10Y (bp)", "Fit error (bp)", "Bonds"]
+            with st.expander("Curve table (last 30 trading days)"):
+                st.markdown(render_centered_html_table(ct, format_dict={**{tenor_label(c): "{:.3f}%" for c in TCOLS},
+                            "2Y–10Y (bp)": "{:.0f}", "Fit error (bp)": "{:.0f}", "Bonds": "{:.0f}"}), unsafe_allow_html=True)
+            st.download_button("⬇️ Download full curve history (Excel)", data=to_excel_bytes(curve, "Yield Curve"),
+                               file_name="yield_curve_history.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        # TAB 2: RICH / CHEAP
+        with yc_tab2:
+            dates = load_curve_sql("SELECT DISTINCT curve_date FROM public.bond_rich_cheap ORDER BY curve_date DESC")["curve_date"]
+            d_sel = st.selectbox("Date", [str(pd.to_datetime(x).date()) for x in dates], index=0)
+            rc = load_curve_sql("SELECT * FROM public.bond_rich_cheap WHERE curve_date = :d", {"d": d_sel})
+            rc["curve_date"] = rc["curve_date"].astype(str)
+            st.caption("Spread = market yield − curve yield at the same remaining maturity. "
+                       "Red (positive) = cheap, yields more than the curve. Blue (negative) = rich, yields less.")
+            st.altair_chart(alt.Chart(rc).mark_circle(size=70, opacity=0.8).encode(
+                x=alt.X("remmat:Q", title="Remaining maturity (years)"),
+                y=alt.Y("spread_bp:Q", title="Spread to curve (bp)"),
+                color=alt.condition("datum.spread_bp > 0", alt.value("#dc2626"), alt.value("#2563eb")),
+                tooltip=[alt.Tooltip("name:N", title="Security"), "isin", alt.Tooltip("remmat:Q", format=".2f", title="Rem. mat."),
+                         "coupon", alt.Tooltip("yield:Q", title="Market yield"), alt.Tooltip("fit_yield:Q", title="Curve yield"),
+                         alt.Tooltip("spread_bp:Q", title="Spread bp"), alt.Tooltip("outstandingmn:Q", title="Outstanding (mn)")],
+            ).properties(height=380), width="stretch")
+            show = rc[["name", "isin", "remmat", "coupon", "yield", "fit_yield", "spread_bp", "outstandingmn"]].copy()
+            show["outstandingmn"] = show["outstandingmn"] / 10.0
+            show.columns = ["Securities Name", "ISIN", "Rem. Maturity", "Coupon", "Market Yield", "Curve Yield", "Spread (bp)", "Outstanding (BDT Cr)"]
+            fmt = {"Rem. Maturity": "{:.2f}", "Coupon": "{:.2f}%", "Market Yield": "{:.4f}%", "Curve Yield": "{:.4f}%",
+                   "Spread (bp)": "{:+.1f}", "Outstanding (BDT Cr)": "{:,.2f}"}
+            r1, r2 = st.columns(2, gap="large")
+            with r1:
+                st.markdown("<div class='bill-header'>Cheapest 15</div>", unsafe_allow_html=True)
+                st.markdown(render_centered_html_table(show.nlargest(15, "Spread (bp)"), format_dict=fmt), unsafe_allow_html=True)
+            with r2:
+                st.markdown("<div class='bond-header'>Richest 15</div>", unsafe_allow_html=True)
+                st.markdown(render_centered_html_table(show.nsmallest(15, "Spread (bp)"), format_dict=fmt), unsafe_allow_html=True)
+            st.download_button(f"⬇️ Download all bonds for {d_sel} (Excel)", data=to_excel_bytes(show, "Rich_Cheap"),
+                               file_name=f"bond_rich_cheap_{d_sel}.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        # TAB 3: AUCTIONS VS CURVE
+        with yc_tab3:
+            av = load_curve_sql("SELECT * FROM public.auction_vs_curve ORDER BY auction_date")
+            av["auction_date"] = pd.to_datetime(av["auction_date"])
+            st.caption("Cut-off yield minus the curve on the last trading day before the auction (what was known when bidding). "
+                       "Bill figures are extended from the bond curve, so treat them as approximate. 3-year FRTBs have no curve figure.")
+            order = ["14 days", "28 days", "91 days", "182 days", "364 days", "2yr", "3yr", "5yr", "10yr", "15yr", "20yr"]
+            present = set(av["bucket"].dropna())
+            buckets = [b for b in order if b in present] + sorted(present - set(order))
+
+            has = av.dropna(subset=["cutoff_vs_curve_bp"])
+            summ = (has.groupby("bucket")
+                    .agg(**{"Auctions": ("isin", "size"),
+                            "Median vs Curve (bp)": ("cutoff_vs_curve_bp", "median"),
+                            "25th pct (bp)": ("cutoff_vs_curve_bp", lambda x: x.quantile(.25)),
+                            "75th pct (bp)": ("cutoff_vs_curve_bp", lambda x: x.quantile(.75)),
+                            "Median vs Same Bond (bp)": ("cutoff_vs_same_isin_bp", "median"),
+                            "Median Bid-to-Cover": ("bid_to_cover", "median"),
+                            "Median Accepted Range (bp)": ("accepted_range_bp", "median")})
+                    .reindex([b for b in buckets if b in set(has["bucket"])]).reset_index()
+                    .rename(columns={"bucket": "Tenor"}))
+            summ = summ.astype(object).where(summ.notna(), "-")   # show "-" where there is no figure
+            st.markdown("#### Summary by tenor (since June 2024)")
+            st.markdown(render_centered_html_table(summ, format_dict={c: "{:+.1f}" for c in summ.columns if "bp" in c}
+                        | {"Median Bid-to-Cover": "{:.2f}", "Auctions": "{:.0f}"}), unsafe_allow_html=True)
+
+            bsel = st.multiselect("Tenors to show", buckets,
+                                  default=[b for b in ["2yr", "5yr", "10yr", "15yr", "20yr"] if b in buckets])
+            v = av[av["bucket"].isin(bsel)]
+            st.altair_chart(alt.Chart(v.dropna(subset=["cutoff_vs_curve_bp"])).mark_circle(size=60).encode(
+                x=alt.X("auction_date:T", title=None),
+                y=alt.Y("cutoff_vs_curve_bp:Q", title="Cut-off minus curve (bp)"),
+                color=alt.Color("bucket:N", sort=order, legend=alt.Legend(orient="bottom", title=None)),
+                tooltip=[alt.Tooltip("auction_date:T", title="Date"), alt.Tooltip("securities_name:N", title="Security"),
+                         alt.Tooltip("cut_off_yield:Q", title="Cut-off"), alt.Tooltip("curve_yield:Q", title="Curve"),
+                         alt.Tooltip("cutoff_vs_curve_bp:Q", title="Spread bp"), alt.Tooltip("bid_to_cover:Q", title="Bid-to-cover")],
+            ).properties(height=360), width="stretch")
+
+            at = v.iloc[::-1][["auction_date", "securities_name", "rem_yrs", "face_value_received", "face_value_accepted",
+                               "bid_to_cover", "cut_off_yield", "curve_yield", "cutoff_vs_curve_bp",
+                               "same_isin_mkt_yield", "cutoff_vs_same_isin_bp"]].copy()
+            at["auction_date"] = at["auction_date"].dt.strftime("%Y-%m-%d")
+            at.columns = ["Auction Date", "Security", "Rem. Yrs", "Received (Cr)", "Accepted (Cr)", "Bid-to-Cover",
+                          "Cut-off %", "Curve %", "vs Curve (bp)", "Same Bond Mkt %", "vs Same Bond (bp)"]
+            st.dataframe(at, hide_index=True, width="stretch")
+            st.download_button("⬇️ Download auctions vs curve (Excel)", data=to_excel_bytes(at, "Auctions_vs_Curve"),
+                               file_name="auctions_vs_curve.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
 
 except Exception as e:
     st.error("🚨 An unhandled exception occurred in the app:")
