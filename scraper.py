@@ -1,35 +1,31 @@
 import os
+import random
+import re
+import sys
 import time
-import threading
-import concurrent.futures
 from datetime import datetime, timedelta, timezone
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 from sqlalchemy import create_engine, text
+from playwright.sync_api import sync_playwright
 
-ENDPOINTS = {
-    "BGTB": "https://gsom.bb.org.bd/index.php/tbond",
-    "FRTB": "https://gsom.bb.org.bd/index.php/frtb"
-}
+TREASURY_URL = "https://www.bb.org.bd/en/index.php/monetaryactivity/treasury"
+DEBUG_DIR = "debug_output"  # upload this folder as a GitHub Actions artifact to inspect failures
 
-# ---- Date range settings -------------------------------------------------
-# By default the script fills from the day AFTER the last date already stored
-# in the database up to TODAY (Bangladesh time). Nothing to edit each time.
-#
-# If you ever want to re-scan older dates to fill gaps, set START_OVERRIDE,
-# e.g. START_OVERRIDE = "2025-09-08". Dates already in the DB are skipped.
-START_OVERRIDE = None
-DEFAULT_START = "2024-01-01"   # used only if the table is empty
-BD_TZ = timezone(timedelta(hours=6))  # Bangladesh time (UTC+6, no daylight saving)
-# --------------------------------------------------------------------------
+# New table (see the CREATE TABLE statement in the chat). The old table's unique
+# key was (ISIN, Data_Period), which merged different auctions into one row.
+TABLE = "public.treasury_auctions"
+
+# How many months back to look. The daily job only needs a few; for the ONE-TIME history load
+# run it once with the environment variable TREASURY_MONTHS_BACK=240 (20 years).
+MONTHS_BACK = int(os.environ.get("TREASURY_MONTHS_BACK", "6"))
+ALWAYS_REFRESH = 2    # current month + previous month are re-scraped on EVERY run
+BD_TZ = timezone(timedelta(hours=6))  # Bangladesh time (UTC+6)
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 if not DATABASE_URL:
     raise ValueError("DATABASE_URL secret is missing!")
 
-# Database connection pool scaled for 6+ worker threads
 engine = create_engine(
     DATABASE_URL,
     connect_args={'prepare_threshold': None},
@@ -37,52 +33,38 @@ engine = create_engine(
     max_overflow=6,
 )
 
-UPSERT_SQL = text("""
-    INSERT INTO public.daily_securities
-    ("Sl. No.", "ISIN", "Securities Name", "Securities Type", "Issue Date",
-     "Maturity/ Expiry Date", "Coupon Rate", "Coupon Freqency", "Last Coupon Date",
-     "Next Coupon Date", "Issue Price", "Remaining Maturity", "Market Yield",
-     "Market Price", "Outstanding BDT (in Mill)", "Category", "Data_Date")
-    VALUES (:sl, :isin, :name, :stype, :issue, :mat, :coupon, :freq, :last_c, :next_c,
-            :iprice, :rem, :yield_, :price, :out, :cat, :ddate)
-    ON CONFLICT ("ISIN", "Data_Date") DO UPDATE SET
-        "Market Yield" = EXCLUDED."Market Yield",
-        "Market Price" = EXCLUDED."Market Price",
-        "Outstanding BDT (in Mill)" = EXCLUDED."Outstanding BDT (in Mill)",
-        "Remaining Maturity" = EXCLUDED."Remaining Maturity",
-        "Coupon Rate" = EXCLUDED."Coupon Rate",
-        "Next Coupon Date" = EXCLUDED."Next Coupon Date",
-        "Category" = EXCLUDED."Category";
+# One row = one auction line. The key includes the issue date, name and tenor,
+# so several securities/auctions in the same month can no longer overwrite each
+# other (this was happening whenever the ISIN was blank, i.e. the older years).
+UPSERT_SQL = text(f"""
+    INSERT INTO {TABLE}
+    ("Month", "Year", "ISIN", "Securities_Name", "Tenor", "Bids_Received",
+     "Face_Value_Received", "Range_Yields_Received", "Bids_Accepted",
+     "Face_Value_Accepted", "Sale_Value", "Range_Yields_Accepted",
+     "Weighted_Avg_Price", "Cut_Off_Yield", "Data_Period",
+     "Issue_Date", "Standard_Devolvement_Yield")
+    VALUES (:month, :year, :isin, :name, :tenor, :bids_rec, :fv_rec,
+            :range_rec, :bids_acc, :fv_acc, :sale_val, :range_acc,
+            :waprice, :cutoff, :period, :issue_date, :std_devol)
+    ON CONFLICT ("Data_Period", "Issue_Date", "ISIN", "Securities_Name", "Tenor") DO UPDATE SET
+        "Bids_Received" = EXCLUDED."Bids_Received",
+        "Face_Value_Received" = EXCLUDED."Face_Value_Received",
+        "Range_Yields_Received" = EXCLUDED."Range_Yields_Received",
+        "Bids_Accepted" = EXCLUDED."Bids_Accepted",
+        "Face_Value_Accepted" = EXCLUDED."Face_Value_Accepted",
+        "Sale_Value" = EXCLUDED."Sale_Value",
+        "Range_Yields_Accepted" = EXCLUDED."Range_Yields_Accepted",
+        "Weighted_Avg_Price" = EXCLUDED."Weighted_Avg_Price",
+        "Cut_Off_Yield" = EXCLUDED."Cut_Off_Yield",
+        "Standard_Devolvement_Yield" = EXCLUDED."Standard_Devolvement_Yield";
 """)
 
-thread_local = threading.local()
 
-def get_session():
-    """Provides a thread-isolated Session object with robust connection retries."""
-    if not hasattr(thread_local, "session"):
-        session = requests.Session()
-        retry_strategy = Retry(
-            total=5,
-            backoff_factor=1.5,
-            status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["POST", "GET"]
-        )
-        adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=10, pool_maxsize=10)
-        session.mount("https://", adapter)
-        session.mount("http://", adapter)
-        thread_local.session = session
-    return thread_local.session
-
-def get_existing_dates():
-    """Queries the database to skip dates that already exist."""
+def get_existing_periods():
     with engine.connect() as conn:
-        res = conn.execute(text('SELECT DISTINCT "Data_Date"::TEXT FROM public.daily_securities'))
+        res = conn.execute(text(f'SELECT DISTINCT "Data_Period" FROM {TABLE}'))
         return set(row[0] for row in res.fetchall())
 
-def get_last_date():
-    """Latest Data_Date already stored (None if the table is empty)."""
-    with engine.connect() as conn:
-        return conn.execute(text('SELECT MAX("Data_Date") FROM public.daily_securities')).scalar()
 
 def upsert_records(records):
     if not records:
@@ -90,120 +72,287 @@ def upsert_records(records):
     with engine.begin() as conn:
         conn.execute(UPSERT_SQL, records)
 
-def parse_table(html_text, date_str, category_name):
+
+ISIN_RE = re.compile(r"^(\S+)\s*(.*)$")
+
+
+def split_isin(raw):
+    """'BD0929441204 (Re-issuance: 2.73 Yr.)' -> ('BD0929441204', '(Re-issuance: 2.73 Yr.)')"""
+    raw = raw.strip()
+    m = ISIN_RE.match(raw)
+    if not m:
+        return "", ""
+    return m.group(1), m.group(2).strip()
+
+
+def to_float(val):
+    """Number, or None when the cell is blank/unparseable (None = missing, not zero)."""
+    try:
+        return float(val.replace(",", "").strip())
+    except Exception:
+        return None
+
+
+def parse_treasury_table(html_text, month_str, year_str):
+    """
+    Table layout (14 columns, 2-row header):
+      [0]  Issue date
+      [1]  ISIN Number (may include a re-issuance note in parentheses; blank in old years)
+      [2]  Remaining Maturity (aprx)
+      [3]  Tenor and name
+      [4]  Bids received - No of bids
+      [5]  Bids received - Face value (Cr.Tk.)
+      [6]  Bids received - Range of yields (%)
+      [7]  Bids accepted - No of bids
+      [8]  Bids accepted - Face value (Cr.Tk.)
+      [9]  Bids accepted - Sale value (Cr.Tk.)
+      [10] Bids accepted - Range of yields (%)
+      [11] Bids accepted - Weighted average Price (taka)
+      [12] Bids accepted - Cut off yield (%)
+      [13] Bids accepted - Standard/Devolvement Yield (%) (often blank for T-Bills)
+    """
     soup = BeautifulSoup(html_text, 'html.parser')
-    table = soup.find("table", {"class": "table"})
-    if not table or not table.find("tbody"):
+    table = soup.find("table")
+    if not table:
         return []
 
-    rows = table.find("tbody").find_all("tr")
+    tbody = table.find("tbody")
+    rows = tbody.find_all("tr") if tbody else table.find_all("tr")[1:]
+
     records = []
+    period_tag = f"{month_str}-{year_str}"
+
     for row in rows:
         cols = [c.get_text(strip=True) for c in row.find_all("td")]
-        if len(cols) < 15:
+        if len(cols) < 14:
             continue
-        try:
-            out_val = float(cols[14].replace(",", "").strip())
-        except Exception:
-            out_val = 0.0
+
+        isin_clean, reissue_note = split_isin(cols[1])
+        tenor_remaining = cols[2]
+        tenor_name = cols[3]
+        display_name = f"{tenor_name} {reissue_note}".strip() if reissue_note else tenor_name
 
         records.append({
-            "sl": cols[0],
-            "isin": cols[1],
-            "name": cols[2],
-            "stype": cols[3],
-            "issue": cols[4],
-            "mat": cols[5],
-            "coupon": cols[6],
-            "freq": cols[7],
-            "last_c": cols[8],
-            "next_c": cols[9],
-            "iprice": cols[10],
-            "rem": cols[11],
-            "yield_": cols[12],
-            "price": cols[13],
-            "out": out_val,
-            "cat": category_name,
-            "ddate": date_str,
+            "month": month_str,
+            "year": int(year_str),
+            "isin": isin_clean,
+            "name": display_name,
+            "tenor": tenor_remaining,
+            "bids_rec": cols[4],
+            "fv_rec": to_float(cols[5]),
+            "range_rec": cols[6],
+            "bids_acc": cols[7],
+            "fv_acc": to_float(cols[8]),
+            "sale_val": to_float(cols[9]),
+            "range_acc": cols[10],
+            "waprice": to_float(cols[11]),
+            "cutoff": to_float(cols[12]),
+            "period": period_tag,
+            "issue_date": cols[0],
+            "std_devol": cols[13],
         })
     return records
 
-def scrape_date_worker(date_str):
-    session = get_session()
-    picker_value = datetime.strptime(date_str, "%Y-%m-%d").strftime("%d-%b-%y").upper()
-    payload = {"picker_date": picker_value, "submit": "Submit"}
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    }
 
-    all_records = []
-    for cat_name, url in ENDPOINTS.items():
-        headers["Referer"] = url
+def month_list(now, n):
+    """Most recent month first: [('Nov','2026'), ('Oct','2026'), ...] (pure Python, no extra packages)."""
+    base = now.year * 12 + (now.month - 1)
+    out = []
+    for i in range(n):
+        y, m = divmod(base - i, 12)
+        out.append((MONTHS[m], str(y)))
+    return out
+
+
+# --- Robustness settings --------------------------------------------------------------
+ATTEMPTS = 3                     # tries per month
+BACKOFF_SECONDS = [5, 20, 60]    # wait after a failed try 1, 2, ...
+ROTATE_EVERY = 20                # start a fresh browser session every N months
+MAX_CONSECUTIVE_FAILS = 4        # stop early (progress is saved) if this many months in a row fail
+PAUSE_RANGE = (2.0, 4.0)         # polite pause between months, in seconds
+MAX_DEBUG_SNAPSHOTS = 3
+BLOCK_WORDS = ["access denied", "forbidden", "captcha", "too many requests", "just a moment",
+               "attention required", "temporarily blocked", "rate limit"]
+
+
+def looks_blocked(html):
+    low = (html or "").lower()
+    return any(w in low for w in BLOCK_WORDS)
+
+
+def fetch_month_html(page, month_name, year_str):
+    """Load the treasury page FRESH, type the month into the date box, press Search, return the HTML.
+    Loading the page every time means one bad response can no longer break all the following months."""
+    page.goto(TREASURY_URL, timeout=60000, wait_until="domcontentloaded")
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    # raises a clear timeout if the page has no search form (error page, block page, ...)
+    page.wait_for_selector("input.datepicker-here", timeout=20000)
+
+    dt = datetime.strptime(f"{month_name} {year_str}", "%b %Y")
+    picker_value = dt.strftime("%B, %Y")  # e.g. "September, 2026"
+    page.evaluate(
+        """(v) => {
+            const input = document.querySelector('input.datepicker-here');
+            if (input) {
+                input.value = v;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+        }""",
+        picker_value,
+    )
+    page.wait_for_timeout(800)
+
+    submit_btn = page.locator("input[name='submit'], button[type='submit']")
+    if submit_btn.count() > 0:
+        submit_btn.first.click()
+    else:
+        page.evaluate("""() => {
+            const f = document.querySelector('form');
+            if (!f) throw new Error('search form not found on the page');
+            f.submit();
+        }""")
+
+    try:
+        page.wait_for_load_state("networkidle", timeout=20000)
+    except Exception:
+        pass
+    page.wait_for_timeout(1000)
+    return page.content()
+
+
+def make_snapshot_saver():
+    count = [0]
+
+    def save(page, html_content, label):
+        if count[0] >= MAX_DEBUG_SNAPSHOTS:
+            return
         try:
-            time.sleep(0.1)  # Micro-throttle per thread to prevent socket saturation
-            resp = session.post(url, data=payload, headers=headers, timeout=30)
-            if resp.status_code == 200:
-                recs = parse_table(resp.text, date_str, cat_name)
-                all_records.extend(recs)
+            os.makedirs(DEBUG_DIR, exist_ok=True)
+            safe = label.replace(" ", "_")
+            with open(f"{DEBUG_DIR}/{safe}.html", "w", encoding="utf-8") as f:
+                f.write(html_content or page.content())
+            page.screenshot(path=f"{DEBUG_DIR}/{safe}.png", full_page=True)
+            count[0] += 1
+            print(f"  Saved debug snapshot {DEBUG_DIR}/{safe}.*", flush=True)
         except Exception as e:
-            print(f"[ERROR] {date_str} ({cat_name}): {e}", flush=True)
+            print(f"  (could not save debug snapshot: {e})", flush=True)
+    return save
 
-    if all_records:
-        upsert_records(all_records)
-        return date_str, len(all_records)
-    return date_str, 0
+
+def scrape_months(new_session, fetch, tasks, save_snapshot, upsert=None, sleep=time.sleep):
+    """Scrape the (month, year) tasks one by one. Retries with a fresh browser session, rotates the
+    session regularly, and stops early (keeping everything saved so far) if the site keeps failing."""
+    upsert = upsert or upsert_records
+    ctx, page = new_session()
+    total_rows, consecutive_failed = 0, 0
+    failed, empty = [], []
+    stopped_early = False
+
+    for i, (m, y) in enumerate(tasks, 1):
+        label, tag = f"{m} {y}", f"[{i}/{len(tasks)}]"
+        if i > 1 and (i - 1) % ROTATE_EVERY == 0:
+            ctx.close()
+            ctx, page = new_session()
+
+        records, last_err, html = [], None, ""
+        for attempt in range(1, ATTEMPTS + 1):
+            try:
+                html = fetch(page, m, y)
+                records = parse_treasury_table(html, m, y)
+                last_err = None
+                if records or attempt >= 2:
+                    break
+                print(f"{tag} {label}: empty result"
+                      f"{' (page looks blocked)' if looks_blocked(html) else ''} - retrying with a fresh session", flush=True)
+            except Exception as e:
+                last_err = e
+                print(f"{tag} [ERROR] {label} (attempt {attempt}): {str(e).splitlines()[0][:200]}", flush=True)
+                if attempt == ATTEMPTS:
+                    break
+            sleep(BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS)) - 1])
+            ctx.close()
+            ctx, page = new_session()
+
+        if records:
+            upsert(records)
+            total_rows += len(records)
+            consecutive_failed = 0
+            print(f"{tag} [OK] {label} -> {len(records)} records", flush=True)
+        elif last_err is not None:
+            failed.append(label)
+            consecutive_failed += 1
+            print(f"{tag} [FAILED] {label}", flush=True)
+            save_snapshot(page, html, f"failed_{label}")
+        else:
+            empty.append(label)
+            print(f"{tag} [EMPTY] {label}{' (page looks blocked)' if looks_blocked(html) else ''}", flush=True)
+            save_snapshot(page, html, f"empty_{label}")
+
+        if consecutive_failed >= MAX_CONSECUTIVE_FAILS:
+            print(f"Stopping early: {consecutive_failed} months in a row failed. The site may be blocking or "
+                  f"down. Everything scraped so far is saved - run again later to continue.", flush=True)
+            stopped_early = True
+            break
+        sleep(random.uniform(*PAUSE_RANGE))
+
+    try:
+        ctx.close()
+    except Exception:
+        pass
+    return {"total_rows": total_rows, "failed": failed, "empty": empty, "stopped_early": stopped_early}
+
 
 def main():
-    # End date = today in Bangladesh time (GitHub Actions servers run in UTC)
-    end_date = datetime.now(BD_TZ).date()
+    existing_periods = get_existing_periods()
+    print(f"Found {len(existing_periods)} existing periods in {TABLE}.", flush=True)
 
-    if START_OVERRIDE:
-        start_date = datetime.strptime(START_OVERRIDE, "%Y-%m-%d").date()
-    else:
-        last_date = get_last_date()
-        if last_date:
-            start_date = last_date + timedelta(days=1)
-        else:
-            start_date = datetime.strptime(DEFAULT_START, "%Y-%m-%d").date()
+    now = datetime.now(BD_TZ)
+    tasks = []
+    for i, (m_str, y_str) in enumerate(month_list(now, MONTHS_BACK)):
+        period_key = f"{m_str}-{y_str}"
+        # Recent months are ALWAYS re-scraped (new auctions keep appearing in the current month);
+        # older months are scraped only if not already stored.
+        if i < ALWAYS_REFRESH or period_key not in existing_periods:
+            tasks.append((m_str, y_str))
 
-    print(f"Bond backfill range: {start_date} -> {end_date}", flush=True)
+    print(f"Starting Playwright scraper for {len(tasks)} periods (oldest back to {MONTHS_BACK} months)...", flush=True)
 
-    existing_dates = get_existing_dates()
-    print(f"Found {len(existing_dates)} existing Bond dates in DB. Skipping duplicate requests...", flush=True)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-setuid-sandbox"],
+        )
 
-    dates = []
-    curr = start_date
-    while curr <= end_date:
-        d_str = curr.strftime("%Y-%m-%d")
-        # Bangladesh weekend = Friday (4) and Saturday (5)
-        if curr.weekday() not in (4, 5) and d_str not in existing_dates:
-            dates.append(d_str)
-        curr += timedelta(days=1)
+        def new_session():
+            ctx = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                           "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                viewport={"width": 1920, "height": 1080},
+                locale="en-US",
+                timezone_id="Asia/Dhaka",
+            )
+            ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+            page = ctx.new_page()
+            page.set_default_timeout(30000)
+            return ctx, page
 
-    dates.reverse()
+        stats = scrape_months(new_session, fetch_month_html, tasks, make_snapshot_saver())
+        browser.close()
 
-    if not dates:
-        print("All Bond dates in range are already stored in the database.", flush=True)
-        return
+    print(f"\nFINISHED! Synced {stats['total_rows']} records. "
+          f"Failed months: {len(stats['failed'])} | empty months: {len(stats['empty'])}", flush=True)
+    if stats["failed"]:
+        print("Failed:", ", ".join(stats["failed"][:30]), flush=True)
 
-    NUM_WORKERS = 6
-    print(f"Starting ingestion for {len(dates)} dates using {NUM_WORKERS} concurrent workers...", flush=True)
+    # Fail loudly so the run shows red, but progress is already saved and a re-run continues.
+    if stats["stopped_early"] or stats["total_rows"] == 0:
+        print("ERROR: run incomplete - marking it as FAILED.", flush=True)
+        sys.exit(1)
 
-    total_rows = 0
-    completed = 0
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
-        futures = {executor.submit(scrape_date_worker, d): d for d in dates}
-        for future in concurrent.futures.as_completed(futures):
-            completed += 1
-            d_str, row_count = future.result()
-            if row_count > 0:
-                total_rows += row_count
-                print(f"[{completed}/{len(dates)}] [OK] {d_str} -> +{row_count} records (BGTB + FRTB)", flush=True)
-            else:
-                print(f"[{completed}/{len(dates)}] [SKIP/EMPTY] {d_str}", flush=True)
-
-    print(f"\nFINISHED! Synced a total of {total_rows} records.", flush=True)
 
 if __name__ == "__main__":
     main()
