@@ -13,6 +13,9 @@ Rules (nothing you typed or uploaded is ever deleted):
     - If not, a row is added with an approximate maturity (auction date + the tenor), so a forecast
       can still be made. Upload the re-issuance PDF later and the exact bond replaces nothing -
       just delete the approximate row in the dashboard if you want.
+  * The auction notice page (auc_notice) gives each bond's exact remaining years and coupon.
+    When a calendar bond line matches a notice (same amount, published shortly before),
+    the exact maturity (auction date + remaining years) and coupon are used.
   * Only auctions from today onwards are added.
 
 The calendar is read by its column headings (91 days, 182 days, 2 yr, 5 yr ...), not by position,
@@ -172,6 +175,40 @@ def parse_calendar_html(html):
     return df.drop_duplicates(["auction_date", "type", "tenor"], keep="last").reset_index(drop=True)
 
 
+NOTICE_URL = "https://www.bb.org.bd/en/index.php/monetaryactivity/auc_notice"
+NOTICE_RE = re.compile(
+    r"(\d{1,2}/\d{1,2}/\d{4})\s*Auction notice for Sale\s*"
+    r"(?:\(\s*Re-?\s*Issue for remaining\s*([\d.]+)\s*years?\s*\)\s*)?"
+    r"of\s*(\d{1,2})\s*Years?\s*(BGTB|FRTB)\s*amounting\s*BDT\s*([\d,]+(?:\.\d+)?)\s*crore"
+    r"(?:\s*bearing coupon rate\s*([\d.]+)\s*%)?", re.I)
+
+
+def parse_notices(html):
+    """Bond auction notices: notice date, remaining years, original tenor, type, amount, coupon."""
+    txt = re.sub(r"\s+", " ", BeautifulSoup(html or "", "html.parser").get_text(" "))
+    out = []
+    for m in NOTICE_RE.finditer(txt):
+        nd, rem, ten, kind, amt, cpn = m.groups()
+        out.append(dict(notice_date=pd.to_datetime(nd, dayfirst=True).date(),
+                        rem_yrs=float(rem) if rem else float(ten), orig_tenor=f"{int(ten)}yr",
+                        type="FRTB" if kind.upper() == "FRTB" else "Bond",
+                        notified_cr=float(amt.replace(",", "")), coupon=float(cpn) if cpn else None))
+    return pd.DataFrame(out, columns=["notice_date", "rem_yrs", "orig_tenor", "type", "notified_cr", "coupon"])
+
+
+def match_notice(notices, d, typ, n_yrs, amount):
+    """The notice for a calendar bond line: same type and amount, published up to 14 days before
+    the auction, remaining maturity closest to the calendar's tenor column."""
+    if notices is None or notices.empty:
+        return None
+    nd = pd.to_datetime(notices["notice_date"])
+    c = notices[(notices["type"] == typ) & ((notices["notified_cr"] - amount).abs() < 0.5)
+                & (nd <= pd.Timestamp(d) + pd.Timedelta(days=7)) & (nd >= pd.Timestamp(d) - pd.Timedelta(days=14))]
+    if c.empty:
+        return None
+    return c.loc[(c["rem_yrs"] - n_yrs).abs().idxmin()]
+
+
 # ----------------------------------------------------------------------------- merging
 def _rem_yrs(row):
     mat = pd.to_datetime(row.get("maturity_date"), errors="coerce")
@@ -181,7 +218,7 @@ def _rem_yrs(row):
     return (mat - pd.Timestamp(row["auction_date"])).days / 365.25
 
 
-def merge_calendar(existing, found, today):
+def merge_calendar(existing, found, today, notices=None):
     """Return (new table, summary). Existing rows are never removed."""
     cal = existing.reindex(columns=CAL_COLS).copy()
     for c in ["auction_date", "maturity_date"]:
@@ -216,10 +253,23 @@ def merge_calendar(existing, found, today):
                 if pd.isna(cal.loc[best, "notified_cr"]):
                     cal.loc[best, "notified_cr"] = f["notified_cr"]
                     updated += 1
+                # a row this script added earlier (no ISIN, no coupon) gets the exact maturity once the notice is out
+                nt = match_notice(notices, d, f["type"], n, f["notified_cr"])
+                if nt is not None and not isinstance(cal.loc[best, "isin"], str) and pd.isna(cal.loc[best, "coupon"]):
+                    cal.loc[best, "maturity_date"] = (pd.Timestamp(d) + pd.Timedelta(days=round(nt["rem_yrs"] * 365.25))).date()
+                    cal.loc[best, "coupon"] = nt["coupon"]
+                    cal.loc[best, "tenor"] = nt["orig_tenor"]
+                    updated += 1
                 continue
-            mat = (pd.Timestamp(d) + pd.DateOffset(years=int(n))).date()
-            added.append(dict(auction_date=d, type=f["type"], tenor=f["tenor"], isin=None,
-                              maturity_date=mat, coupon=None, notified_cr=f["notified_cr"]))
+            nt = match_notice(notices, d, f["type"], n, f["notified_cr"])
+            if nt is not None:   # exact: auction date + remaining years from the notice
+                mat = (pd.Timestamp(d) + pd.Timedelta(days=round(nt["rem_yrs"] * 365.25))).date()
+                tenor, cpn = nt["orig_tenor"], nt["coupon"]
+            else:                # approximate until the notice is published
+                mat = (pd.Timestamp(d) + pd.DateOffset(years=int(n))).date()
+                tenor, cpn = f["tenor"], None
+            added.append(dict(auction_date=d, type=f["type"], tenor=tenor, isin=None,
+                              maturity_date=mat, coupon=cpn, notified_cr=f["notified_cr"]))
 
     if added:
         cal = pd.concat([cal, pd.DataFrame(added, columns=CAL_COLS)], ignore_index=True)
@@ -228,7 +278,7 @@ def merge_calendar(existing, found, today):
 
 
 # ----------------------------------------------------------------------------- fetching
-def fetch_html():
+def fetch_html(url=CAL_URL, must_have="auction date"):
     from playwright.sync_api import sync_playwright
     last = ""
     with sync_playwright() as p:
@@ -242,16 +292,16 @@ def fetch_html():
             ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
             page = ctx.new_page()
             try:
-                page.goto(CAL_URL, timeout=60000, wait_until="domcontentloaded")
+                page.goto(url, timeout=60000, wait_until="domcontentloaded")
                 try:
                     page.wait_for_load_state("networkidle", timeout=15000)
                 except Exception:
                     pass
                 last = page.content()
-                if "auction date" in last.lower() and not any(w in last.lower() for w in BLOCK_WORDS):
+                if must_have in last.lower() and not any(w in last.lower() for w in BLOCK_WORDS):
                     ctx.close()
                     break
-                print(f"Attempt {attempt + 1}: page has no calendar table yet (blocked or still loading).", flush=True)
+                print(f"Attempt {attempt + 1}: {url} not readable yet (blocked or still loading).", flush=True)
             except Exception as e:
                 print(f"Attempt {attempt + 1}: {str(e).splitlines()[0][:200]}", flush=True)
             ctx.close()
@@ -289,6 +339,14 @@ def main():
         sys.exit(1)
     print(found.to_string(index=False))
 
+    notices = None
+    try:   # optional: exact remaining maturity + coupon for the bonds
+        nhtml = fetch_html(NOTICE_URL, "auction notice for sale")
+        notices = parse_notices(nhtml)
+        print(f"Auction notice page: {len(notices)} bond notices found.")
+    except Exception as e:
+        print(f"Auction notice page could not be read ({str(e)[:150]}) - bonds use approximate maturities.")
+
     try:
         existing = pd.read_sql(text(f"SELECT * FROM {SCHEMA}.{TABLE}"), engine)
         table_exists = True
@@ -296,7 +354,7 @@ def main():
         existing, table_exists = pd.DataFrame(columns=CAL_COLS), False
 
     today = datetime.now(BD_TZ).date()
-    cal, s = merge_calendar(existing, found, today)
+    cal, s = merge_calendar(existing, found, today, notices)
     print(f"Upcoming lines: {s['found']} | added: {s['added']} | amounts updated: {s['updated']}")
     if s["added"] == 0 and s["updated"] == 0:
         print("Calendar already up to date.")
