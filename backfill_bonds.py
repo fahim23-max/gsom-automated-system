@@ -23,6 +23,7 @@ ENDPOINTS = {
 START_OVERRIDE = None
 DEFAULT_START = "2024-01-01"   # used only if the table is empty
 BD_TZ = timezone(timedelta(hours=6))  # Bangladesh time (UTC+6, no daylight saving)
+REFRESH_DAYS = 3  # days before today that every run downloads again
 # --------------------------------------------------------------------------
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
@@ -166,10 +167,16 @@ def main():
         else:
             start_date = datetime.strptime(DEFAULT_START, "%Y-%m-%d").date()
 
+    # Always re-download the last few days, even if they are already stored. GSOM is sometimes not
+    # updated yet in the morning (empty page) or shows the previous day's table for today; rows are
+    # upserted, so a later run in the day replaces an early/stale fetch with the real numbers.
+    start_date = min(start_date, end_date - timedelta(days=REFRESH_DAYS))
     print(f"Bond backfill range: {start_date} -> {end_date}", flush=True)
 
     existing_dates = get_existing_dates()
-    print(f"Found {len(existing_dates)} existing Bond dates in DB. Skipping duplicate requests...", flush=True)
+    recent = {(end_date - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(REFRESH_DAYS + 1)}
+    existing_dates -= recent
+    print(f"Found {len(existing_dates)} existing Bond dates in DB (last {REFRESH_DAYS} days are always re-checked).", flush=True)
 
     dates = []
     curr = start_date
