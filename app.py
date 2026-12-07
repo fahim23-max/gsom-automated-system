@@ -1,4 +1,5 @@
 import os
+import re
 import io
 from datetime import timedelta
 import traceback
@@ -1182,7 +1183,9 @@ try:
                     d[c] = pd.to_datetime(d[c], errors="coerce").dt.date
                 return d.reindex(columns=CAL_COLS)
 
-            if "cal_df" not in st.session_state:
+            # Re-read the saved calendar on every page run (so rows added elsewhere show up at once),
+            # except while a just-uploaded PDF is waiting to be reviewed and saved.
+            if "cal_df" not in st.session_state or not st.session_state.get("cal_dirty", False):
                 st.session_state["cal_df"] = load_calendar()
 
             # ---------- add / edit the calendar
@@ -1207,6 +1210,7 @@ try:
                             merged = pd.concat([st.session_state["cal_df"], new_rows], ignore_index=True)
                             merged["_k"] = merged["auction_date"].astype(str) + "|" + merged["isin"].fillna(merged["tenor"]).astype(str)
                             st.session_state["cal_df"] = merged.drop_duplicates("_k", keep="last").drop(columns="_k").reset_index(drop=True)
+                            st.session_state["cal_dirty"] = True
                             st.success(f"Read {len(new_rows)} auctions from the PDF. Check them below, then press 💾 Save.")
 
                     st.caption("Edit any cell, add a row with the + at the bottom, or tick rows and press the bin to delete. "
@@ -1229,6 +1233,7 @@ try:
                         save["isin"] = save["isin"].replace("", None)
                         save.to_sql("notified_amounts", engine, schema="public", if_exists="replace", index=False)
                         st.session_state["cal_df"] = load_calendar()
+                        st.session_state["cal_dirty"] = False
                         st.success(f"Saved {len(save)} auctions.")
                         st.rerun()
                 else:
@@ -1271,7 +1276,7 @@ try:
                 return render_centered_html_table(t, format_dict=f)
 
             # upcoming
-            cal = st.session_state["cal_df"].dropna(subset=["auction_date", "notified_cr"]).copy()
+            cal = st.session_state["cal_df"].dropna(subset=["auction_date"]).copy()   # rows without an amount are still forecast
             cal["auction_date"] = pd.to_datetime(cal["auction_date"])
             cal_up = cal[cal["auction_date"] >= today]
             st.markdown("#### 🗓️ Upcoming auctions")
@@ -1284,14 +1289,44 @@ try:
                 mkt = (mkt_now.drop_duplicates("ISIN").set_index("ISIN")["Market Yield"].astype(str)
                        .str.replace("%", "", regex=False).pipe(pd.to_numeric, errors="coerce")
                        if not mkt_now.empty else pd.Series(dtype=float))
-                up["same_isin_mkt_yield"] = [mkt.get(i, np.nan) if isinstance(i, str) else np.nan for i in up["isin"]]
+                # market yield: bonds -> that bond's own GSOM yield (curve if not traded); bills -> GSOM bill yield at the tenor
+                bills_now = load_snapshot("daily_bills", latest_bill_date)
+                bill_curve = pd.DataFrame()
+                if not bills_now.empty and {"Remaining Maturity", "Market Yield"} <= set(bills_now.columns):
+                    bill_curve = pd.DataFrame({
+                        "days": pd.to_numeric(bills_now["Remaining Maturity"], errors="coerce"),
+                        "y": pd.to_numeric(bills_now["Market Yield"].astype(str).str.replace("%", "", regex=False),
+                                           errors="coerce")}).dropna()
+                    bill_curve = bill_curve[(bill_curve["days"] > 0) & (bill_curve["y"] > 0)].sort_values("days")
+
+                def market_yield(r):
+                    if r["kind"] == "Bond":
+                        v = mkt.get(r["isin"], np.nan) if isinstance(r["isin"], str) else np.nan
+                        return v if pd.notna(v) else r["curve_yield"]
+                    if r["kind"] == "Bill" and len(bill_curve) >= 3:
+                        d = pd.to_numeric(re.sub(r"\D", "", str(r["tenor"])) or np.nan)
+                        return float(np.interp(d, bill_curve["days"], bill_curve["y"])) if pd.notna(d) else np.nan
+                    return np.nan
+
+                up["market_yield"] = up.apply(market_yield, axis=1)
                 up["date_str"] = up["auction_date"].dt.strftime("%d %b %Y")
+                up["isin_show"] = [i if isinstance(i, str) and i else "new issue" for i in up["isin"]]
+                up["curve_show"] = [c if k == "Bond" else "not used for bills" for k, c in zip(up["kind"], up["curve_yield"])]
+                up["call_show"] = [c if k == "Bill" else "not used for bonds" for k, c in zip(up["kind"], up["call_chg_bp"])]
                 st.markdown(fmt_table(
                     up,
-                    ["date_str", "kind", "tenor", "isin", "rem_yrs", "notified_cr", "curve_yield", "same_isin_mkt_yield",
-                     "call_chg_bp", "bias_bp", "low", "central", "high"],
-                    ["Auction Date", "Type", "Tenor", "ISIN", "Rem. Yrs", "Notified (Cr)", "Curve %", "Same Bond Mkt %",
-                     "Call Rate Chg (bp)", "Learned Adj. (bp)", "Low %", "Central %", "High %"]), unsafe_allow_html=True)
+                    ["date_str", "kind", "tenor", "isin_show", "rem_yrs", "notified_cr", "naive", "market_yield",
+                     "curve_show", "call_show", "bias_bp", "low", "central", "high"],
+                    ["Auction Date", "Type", "Tenor", "ISIN", "Rem. Yrs", "Notified (Cr)", "Last Cut-off %",
+                     "Market Yield %", "Curve %", "Call Rate Chg (bp)", "Learned Adj. (bp)", "Low %", "Central %",
+                     "High %"]), unsafe_allow_html=True)
+                st.caption("Last Cut-off = previous auction of the same tenor. Market Yield = the bond's own GSOM yield "
+                           "(curve if it did not trade) or, for bills, the GSOM bill yield at that tenor.")
+                if cm_rows is not None and len(cm_rows):
+                    cm_last = pd.to_datetime(cm_rows["data_date"]).max()
+                    if (today - cm_last).days > 4:
+                        st.caption(f"Note: call money data was last updated {cm_last:%d %b %Y}, so bill forecasts include "
+                                   "call-rate moves only up to that date.")
 
             # completed (frozen forecasts from the log, never recalculated)
             done = flog[flog["actual_cutoff"].notna() & flog["central"].notna()].sort_values(["auction_date", "kind", "rem_yrs"])
