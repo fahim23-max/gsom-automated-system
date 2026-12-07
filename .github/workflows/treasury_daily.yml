@@ -1,0 +1,77 @@
+name: Treasury Auction Results (daily)
+
+# Collects Bangladesh Bank auction results automatically from
+# https://www.bb.org.bd/en/index.php/monetaryactivity/treasury into public.treasury_auctions
+# (current + previous month are re-checked every run, so new auctions are picked up and nothing is duplicated),
+# then rebuilds the auction analysis so the dashboard's "Completed: forecast vs actual" table gets the results.
+
+on:
+  schedule:
+    # Auctions: Sunday (T-bills) and Tuesday (T-bonds). Results are published on Monday and Wednesday.
+    - cron: '15 6,9,12 * * 1,3'   # Monday & Wednesday: 12:15 PM, 3:15 PM and 6:15 PM BST
+    - cron: '15 3 * * *'          # every day at 9:15 AM BST (catch-up if a result came out late)
+  workflow_dispatch:          # optional: run now from the Actions tab
+
+concurrency:
+  group: scrape-gsom          # shares the queue with "Scrape GSOM Data" so the two never write at the same time
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write              # only used by the keep-alive step
+
+jobs:
+  treasury:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      TREASURY_MONTHS_BACK: "3"   # look back 3 months; older months already stored are skipped
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
+
+      - name: Collect auction results
+        id: auctions
+        continue-on-error: true
+        run: python scraper_treasury_daily.py
+
+      # Refreshes auction_vs_curve and the forecast log (adds actual cut-offs to frozen forecasts).
+      - name: Rebuild auction analysis and forecast results
+        id: curve
+        continue-on-error: true
+        run: python build_curve.py
+
+      - name: Upload debug snapshot (only if the site blocked or changed)
+        if: steps.auctions.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: treasury-daily-debug
+          path: debug_*.html
+          if-no-files-found: ignore
+
+      - name: Keep the schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          WF=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${WF}/enable" || echo "keep-alive call failed (ignored)"
+
+      - name: Fail the run if any step failed
+        if: steps.auctions.outcome == 'failure' || steps.curve.outcome == 'failure'
+        run: |
+          echo "auctions=${{ steps.auctions.outcome }}  curve=${{ steps.curve.outcome }}"
+          exit 1
