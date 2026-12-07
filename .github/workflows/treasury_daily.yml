@@ -48,6 +48,13 @@ jobs:
         continue-on-error: true
         run: python scraper_treasury_daily.py
 
+      # Reads Bangladesh Bank's auction calendar page and adds upcoming T-bill / T-bond auctions
+      # (date, tenor, notified amount) to public.notified_amounts, so they get forecasts automatically.
+      - name: Update upcoming auction calendar
+        id: calendar
+        continue-on-error: true
+        run: python scraper_auction_calendar.py
+
       # Refreshes auction_vs_curve and the forecast log (adds actual cut-offs to frozen forecasts).
       - name: Rebuild auction analysis and forecast results
         id: curve
@@ -55,11 +62,13 @@ jobs:
         run: python build_curve.py
 
       - name: Upload debug snapshot (only if the site blocked or changed)
-        if: steps.auctions.outcome == 'failure'
+        if: steps.auctions.outcome == 'failure' || steps.calendar.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: treasury-daily-debug
-          path: debug_*.html
+          path: |
+            debug_output/
+            debug_*.html
           if-no-files-found: ignore
 
       - name: Keep the schedule alive
@@ -71,7 +80,7 @@ jobs:
           gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${WF}/enable" || echo "keep-alive call failed (ignored)"
 
       - name: Fail the run if any step failed
-        if: steps.auctions.outcome == 'failure' || steps.curve.outcome == 'failure'
+        if: steps.auctions.outcome == 'failure' || steps.calendar.outcome == 'failure' || steps.curve.outcome == 'failure'
         run: |
-          echo "auctions=${{ steps.auctions.outcome }}  curve=${{ steps.curve.outcome }}"
+          echo "auctions=${{ steps.auctions.outcome }}  calendar=${{ steps.calendar.outcome }}  curve=${{ steps.curve.outcome }}"
           exit 1
