@@ -5,15 +5,15 @@ name: Scrape GSOM Data
 
 on:
   schedule:
-    # GitHub often delays or skips single cron runs, so there are three attempts a day.
-    # Every scraper only fetches dates that are not stored yet, so extra runs are harmless.
-    - cron: '15 2 * * *'    # 8:15 AM BST
-    - cron: '15 4 * * *'    #  10:15 AM BST
-    - cron: '15 10 * * *'   #  6:15 PM BST
+    # GitHub often runs scheduled jobs hours late or skips them, so this tries EVERY HOUR,
+    # 8:41 AM to 11:41 PM Bangladesh time, Sunday-Thursday (GSOM has no data on Fri/Sat).
+    # Extra runs are harmless: the last 3 days are re-checked and rows are updated, never doubled.
+    # Minute 41 (not :00 or :15) because GitHub is busiest at the start of each hour.
+    - cron: '41 2-17 * * 0-4'
   workflow_dispatch: # Allows manual run anytime
 
 concurrency:
-  group: scrape-gsom
+  group: gsom-site          # own queue, so it never cancels a waiting "Treasury Auction Results" run
   cancel-in-progress: false
 
 permissions:
