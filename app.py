@@ -1021,7 +1021,7 @@ try:
                 <div class="custom-metric-delta">10Y minus 2Y</div>
             </div>""", unsafe_allow_html=True)
 
-        yc_tab1, yc_tab2, yc_tab3, yc_tab4 = st.tabs(["📉 Yield Curve", "⚖️ Bond Rich / Cheap", "🏦 Auctions vs Curve", "🗓️ Upcoming Auctions"])
+        yc_tab1, yc_tab2, yc_tab3, yc_tab5, yc_tab4 = st.tabs(["📉 Yield Curve", "⚖️ Bond Rich / Cheap", "🏦 Auctions vs Curve", "📅 Monthly Cut-offs", "🗓️ Upcoming Auctions"])
 
         # TAB 1: CURVE
         with yc_tab1:
@@ -1147,6 +1147,203 @@ try:
             st.download_button("⬇️ Download auctions vs curve (Excel)", data=to_excel_bytes(at, "Auctions_vs_Curve"),
                                file_name="auctions_vs_curve.xlsx",
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        # TAB 5: MONTHLY CUT-OFF REPORT
+        # Every security's auction cut-off month by month, and the change over one month.
+        with yc_tab5:
+            mr = load_curve_sql("SELECT auction_date, isin, securities_name, type, bucket, rem_yrs, "
+                                "cut_off_yield, face_value_accepted FROM public.auction_vs_curve ORDER BY auction_date")
+            mr["auction_date"] = pd.to_datetime(mr["auction_date"])
+            mr = mr.dropna(subset=["auction_date", "cut_off_yield"])
+            if mr.empty:
+                st.info("No auction results stored yet.")
+            else:
+                st.caption("Cut-off yields from Bangladesh Bank auctions, grouped by security. Bonds are re-issued with "
+                           "different remaining maturities, so by default they are grouped like Bangladesh Bank's auction "
+                           "calendar: by remaining maturity (a 10-year bond with 5.46 years left counts as 5yr).")
+                last_db = mr["auction_date"].max()
+                o1, o2, o3 = st.columns([1, 1, 1.6], gap="medium")
+                today_bd = (pd.Timestamp.now(tz="UTC") + pd.Timedelta(hours=6)).date()   # Bangladesh date
+                ref_date = o1.date_input("As of date", value=today_bd,
+                                         min_value=mr["auction_date"].min().date(), key="mcr_date")
+                cmp_date = o2.date_input("Compare with", value=(pd.Timestamp(ref_date) - pd.DateOffset(months=1)).date(),
+                                         min_value=mr["auction_date"].min().date(), key=f"mcr_cmp_{ref_date}")
+                bond_grp = o3.radio("Group bonds by", ["Remaining maturity (BB calendar)", "Original tenor"],
+                                    horizontal=True, key="mcr_grp")
+
+                STD = [2, 5, 10, 15, 20]
+
+                def sec_label(r):
+                    name = str(r["securities_name"]).upper()
+                    if r["type"] == "Bill" or "BILL" in name:
+                        return str(r["bucket"])
+                    if "FRT" in name:
+                        return f"{r['bucket']} FRTB"
+                    if bond_grp.startswith("Remaining") and pd.notna(r["rem_yrs"]):
+                        n = min(STD, key=lambda t: abs(t - float(r["rem_yrs"])))
+                        return f"{n}yr"
+                    return str(r["bucket"])
+
+                mr["Security"] = mr.apply(sec_label, axis=1)
+
+                def _chg_color(v):
+                    if pd.isna(v) or abs(v) < 0.5:
+                        return ""
+                    return "color:#b91c1c;font-weight:600" if v > 0 else "color:#15803d;font-weight:600"
+
+                ORDER = ["14 days", "28 days", "91 days", "182 days", "364 days", "2yr", "3yr", "3yr FRTB", "5yr",
+                         "10yr", "15yr", "20yr"]
+                secs = [x for x in ORDER if x in set(mr["Security"])] + sorted(set(mr["Security"]) - set(ORDER))
+                ref = pd.Timestamp(ref_date)
+                cmpd = pd.Timestamp(cmp_date)
+                upto = mr[mr["auction_date"] <= ref]
+
+                # ---- 1. rate in force on two dates (the last auction on or before each date is carried forward)
+                st.markdown(f"#### Cut-off rates as of {ref:%d %b %Y} and {cmpd:%d %b %Y}")
+
+                def as_of(sname, d):
+                    g = mr[(mr["Security"] == sname) & (mr["auction_date"] <= d)].sort_values("auction_date")
+                    return g.iloc[-1] if len(g) else None
+
+                rows = []
+                for sname in secs:
+                    a, c = as_of(sname, ref), as_of(sname, cmpd)
+                    if a is None and c is None:
+                        continue
+                    rows.append({
+                        "Security": sname,
+                        f"Rate on {ref:%d %b %Y} %": a["cut_off_yield"] if a is not None else np.nan,
+                        "From Auction of": a["auction_date"].strftime("%d %b %Y") if a is not None else "-",
+                        f"Rate on {cmpd:%d %b %Y} %": c["cut_off_yield"] if c is not None else np.nan,
+                        "From Auction of ": c["auction_date"].strftime("%d %b %Y") if c is not None else "-",
+                        "Change (bp)": (a["cut_off_yield"] - c["cut_off_yield"]) * 100
+                                       if a is not None and c is not None else np.nan,
+                        "_stale": a is not None and a["auction_date"] < ref - pd.DateOffset(months=3),
+                    })
+                cmp_df = pd.DataFrame(rows)
+                if cmp_df.empty:
+                    st.info("No auctions on or before these dates.")
+                    wide = pd.DataFrame()
+                else:
+                    stale = cmp_df.pop("_stale")
+                    MAIN = ["91 days", "182 days", "364 days", "2yr", "5yr", "10yr", "15yr", "20yr"]
+                    show_extra = st.checkbox("Also show other securities (14/28-day bills, FRTB)", value=False,
+                                             key="mcr_extra")
+                    sub = cmp_df if show_extra else cmp_df[cmp_df["Security"].isin(MAIN)]
+                    head = {s_: (f"{s_} T.Bill" if "days" in s_ else s_.replace(" FRTB", " FRTB") if "FRTB" in s_
+                                 else f"{s_} T.Bond") for s_ in sub["Security"]}
+                    r_new, r_old = f"Rate on {ref:%d %b %Y} %", f"Rate on {cmpd:%d %b %Y} %"
+
+                    def _pct(v):
+                        return "-" if pd.isna(v) else f"{v:.2f}%"
+
+                    def _chg(v):
+                        if pd.isna(v):
+                            return "-"
+                        col = "#b91c1c" if v > 0.00005 else "#15803d" if v < -0.00005 else "#334155"
+                        return f'<span style="color:{col};font-weight:700">{v:+.2f}%</span>'
+
+                    lab_old = f"{cmpd.day}{'th' if 11 <= cmpd.day <= 13 else {1:'st',2:'nd',3:'rd'}.get(cmpd.day % 10,'th')} {cmpd:%B %Y}"
+                    lab_new = f"{ref.day}{'th' if 11 <= ref.day <= 13 else {1:'st',2:'nd',3:'rd'}.get(ref.day % 10,'th')} {ref:%B %Y}"
+                    wide = pd.DataFrame(
+                        [[lab_old] + [_pct(v) for v in sub[r_old]],
+                         [lab_new] + [_pct(v) for v in sub[r_new]],
+                         ["Change (+/-)"] + [_chg((n - o)) if pd.notna(n) and pd.notna(o) else "-"
+                                             for n, o in zip(sub[r_new], sub[r_old])]],
+                        columns=["Yield Curve"] + [head[x] for x in sub["Security"]])
+                    st.markdown(render_centered_html_table(wide), unsafe_allow_html=True)
+
+                    note = ("Each rate is the cut-off of that security's last auction on or before the date "
+                            "(e.g. an auction on 7 Dec with none after it gives the rate for 9 Dec). "
+                            "Change in percentage points: red = yield went up, green = came down.")
+                    if (stale & cmp_df["Security"].isin(sub["Security"])).any():
+                        note += (" Not auctioned in the 3 months before the date: "
+                                 + ", ".join(cmp_df.loc[stale & cmp_df["Security"].isin(sub["Security"]), "Security"]) + ".")
+                    st.caption(note)
+                    with st.expander("Which auction each rate comes from"):
+                        rate_cols = [c for c in cmp_df.columns if c.startswith("Rate on")]
+                        st.dataframe(cmp_df.style.format({**{c: "{:.4f}" for c in rate_cols}, "Change (bp)": "{:+.1f}"},
+                                                         na_rep="-").map(_chg_color, subset=["Change (bp)"]),
+                                     hide_index=True, width="stretch")
+
+                month_val = st.radio("Monthly figure", ["Last auction of the month",
+                                                        "Average of the month (weighted by amount accepted)"],
+                                     horizontal=True, key="mcr_val")
+                n_months = st.slider("Months to show", 3, 24, 12, key="mcr_months")
+
+                # ---- 2. month-by-month table
+                st.markdown("#### Month by month")
+                first_month = (ref.to_period("M") - (n_months - 1)).to_timestamp()
+                win = upto[upto["auction_date"] >= first_month].copy()
+                win["Month"] = win["auction_date"].dt.to_period("M")
+                if month_val.startswith("Last"):
+                    mv = win.sort_values("auction_date").groupby(["Security", "Month"])["cut_off_yield"].last()
+                else:
+                    w = win["face_value_accepted"].fillna(0).clip(lower=0)
+                    win["_wy"] = win["cut_off_yield"] * w
+                    win["_w"] = w
+                    agg = win.groupby(["Security", "Month"])[["_wy", "_w"]].sum()
+                    simple = win.groupby(["Security", "Month"])["cut_off_yield"].mean()
+                    mv = (agg["_wy"] / agg["_w"]).where(agg["_w"] > 0, simple)
+                months = pd.period_range(first_month, ref, freq="M")
+                mt = mv.unstack("Month").reindex(index=[x for x in secs if x in mv.index.get_level_values(0)],
+                                                 columns=months)
+                mt.columns = [m.strftime("%b-%y") for m in mt.columns]
+                mt.index.name = "Security"
+                chg = (mt.T.ffill().T.diff(axis=1) * 100).where(mt.notna())   # vs the latest earlier month with an auction
+                mt_show = mt.reset_index()
+                chg_show = chg.iloc[:, 1:].reset_index()
+                cnt = win.groupby(["Security", "Month"]).size().unstack("Month").reindex(index=mt.index, columns=months)
+
+                st.markdown("**Cut-off yield (%)**")
+                st.dataframe(mt_show.style.format({c: "{:.4f}" for c in mt.columns}, na_rep="-"),
+                             hide_index=True, width="stretch")
+                st.markdown("**Change from the previous month with an auction (bp)**")
+                st.dataframe(chg_show.style.format({c: "{:+.1f}" for c in chg_show.columns if c != "Security"}, na_rep="-")
+                             .map(_chg_color,
+                                  subset=[c for c in chg_show.columns if c != "Security"]),
+                             hide_index=True, width="stretch")
+                st.caption("\"-\" = no auction of that security in that month. A change is measured against the most "
+                           "recent earlier month in which the security was auctioned.")
+
+                # ---- 3. chart
+                csel = st.multiselect("Securities in the chart", list(mt.index),
+                                      default=[x for x in ["91 days", "182 days", "364 days", "2yr", "5yr", "10yr"]
+                                               if x in mt.index], key="mcr_chart")
+                long = mv.reset_index()
+                long = long[long["Security"].isin(csel)].copy()
+                long["Month"] = long["Month"].dt.to_timestamp()
+                if len(long):
+                    st.altair_chart(alt.Chart(long).mark_line(point=True).encode(
+                        x=alt.X("Month:T", title=None, axis=alt.Axis(format="%b-%y")),
+                        y=alt.Y("cut_off_yield:Q", title="Cut-off yield (%)", scale=alt.Scale(zero=False)),
+                        color=alt.Color("Security:N", sort=secs, legend=alt.Legend(orient="bottom", title=None)),
+                        tooltip=[alt.Tooltip("Security:N"), alt.Tooltip("Month:T", format="%b %Y"),
+                                 alt.Tooltip("cut_off_yield:Q", title="Cut-off %", format=".4f")],
+                    ).properties(height=340), width="stretch")
+
+                # ---- Excel (all three tables)
+                _buf = io.BytesIO()
+                with pd.ExcelWriter(_buf, engine="openpyxl") as _xw:
+                    if not wide.empty:
+                        wide.replace(r"<[^>]+>", "", regex=True).to_excel(_xw, index=False, sheet_name="Rates on two dates")
+                        cmp_df.to_excel(_xw, index=False, sheet_name="Source auctions")
+                    else:
+                        pd.DataFrame({"Note": ["No auctions"]}).to_excel(_xw, index=False, sheet_name="Rates on two dates")
+                    mt_show.to_excel(_xw, index=False, sheet_name="Monthly cut-off %")
+                    chg_show.to_excel(_xw, index=False, sheet_name="Monthly change bp")
+                    cnt.fillna(0).astype(int).set_axis([m.strftime("%b-%y") for m in months], axis=1).reset_index() \
+                        .to_excel(_xw, index=False, sheet_name="Auctions per month")
+                    upto[upto["auction_date"] >= first_month][["auction_date", "Security", "securities_name", "isin",
+                                                                "rem_yrs", "cut_off_yield", "face_value_accepted"]] \
+                        .rename(columns={"auction_date": "Auction Date", "securities_name": "Security Name", "isin": "ISIN",
+                                         "rem_yrs": "Rem. Yrs", "cut_off_yield": "Cut-off %",
+                                         "face_value_accepted": "Accepted (Cr)"}) \
+                        .to_excel(_xw, index=False, sheet_name="All auctions")
+                st.download_button("⬇️ Download monthly cut-off report (Excel)", data=_buf.getvalue(),
+                                   file_name=f"monthly_cutoff_report_{ref:%Y-%m-%d}.xlsx",
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
 
         # TAB 4: UPCOMING AUCTIONS
         # The calendar is kept in public.notified_amounts. Upload Bangladesh Bank's PDF (or type rows),
