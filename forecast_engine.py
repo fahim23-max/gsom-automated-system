@@ -150,7 +150,13 @@ def raw_forecast(kind, tenor, rem_yrs, day, P):
         p = prev.iloc[-1]
         lc = float(p["cut_off_yield"])
         out["naive"] = lc
-        cm_now = _cm_before(P["cm"], day)
+        # For a future auction, "day" can be weeks out - there's no call-rate reading for a date
+        # that hasn't happened yet, so the freshest available reading should be judged stale (or
+        # not) relative to TODAY (when this forecast is actually being computed), not relative to
+        # the auction date. Otherwise a 3-day-old reading gets wrongly discarded just because the
+        # auction it's forecasting is 10+ days away.
+        asof = min(pd.Timestamp(day), pd.Timestamp.now(tz="Asia/Dhaka").tz_localize(None).normalize())
+        cm_now = _cm_before(P["cm"], asof)
         cm_chg = (cm_now - _cm_before(P["cm"], p["auc_day"])) * 100
         out["call_chg_bp"] = cm_chg
         fit = bl[(bl["auc_day"] < day)].dropna(subset=["cm_chg", "chg"])
