@@ -87,11 +87,20 @@ def prepare(curve, hist, call_money=None):
     return dict(curve=c, hist=h, cm=cm, bills=bills, bonds=bonds)
 
 
+CM_MAX_AGE_DAYS = 5   # a call-money reading older than this many days, relative to the date it's
+                      # being used for, is treated as unavailable rather than silently used as "current"
+
+
 def _cm_before(cm, day):
     if cm is None or not len(cm):
         return np.nan
     i = cm["data_date"].searchsorted(day) - 1
-    return float(cm["rate_avg"].iloc[i]) if i >= 0 else np.nan
+    if i < 0:
+        return np.nan
+    found_date = cm["data_date"].iloc[i]
+    if (pd.Timestamp(day) - found_date).days > CM_MAX_AGE_DAYS:
+        return np.nan
+    return float(cm["rate_avg"].iloc[i])
 
 
 def _curve_before(curve, day):
