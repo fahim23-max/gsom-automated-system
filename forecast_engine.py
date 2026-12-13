@@ -29,6 +29,16 @@ BIAS_CAP_BP = 25.0
 MIN_BIAS_N = 5          # misses needed before bias correction starts
 MIN_BAND_N = 12         # misses needed before bands come from the model's own errors
 BAND_N = 15             # most recent misses used for bands
+CONVERGENCE_WEIGHT = 0.5    # Bill forecasts only: how much to blend the momentum-based estimate
+                            # toward the CURRENT call-rate level (vs. relying purely on the change-
+                            # based slope, which underreacts to a genuine level-shift). This is a
+                            # deliberate middle-ground starting value, NOT a fitted/backtested
+                            # parameter - reverse-engineering the Dec 2026 liquidity-tightening
+                            # episode (call rate ~9.3-9.4% vs. bills clearing ~8.3-8.5%, actual
+                            # cutoffs ~9.1-9.15%) suggested ~0.65 minimized that one event's miss,
+                            # but tuning fully to a single episode risks overfitting to one crisis.
+                            # Revisit properly once enough live auctions (calm and volatile) have
+                            # accumulated to backtest this weight rather than reverse-engineer it.
 BACKTEST_START = "2025-01-01"
 
 
@@ -140,22 +150,38 @@ def raw_forecast(kind, tenor, rem_yrs, day, P):
         p = prev.iloc[-1]
         lc = float(p["cut_off_yield"])
         out["naive"] = lc
-        cm_chg = (_cm_before(P["cm"], day) - _cm_before(P["cm"], p["auc_day"])) * 100
+        cm_now = _cm_before(P["cm"], day)
+        cm_chg = (cm_now - _cm_before(P["cm"], p["auc_day"])) * 100
         out["call_chg_bp"] = cm_chg
         fit = bl[(bl["auc_day"] < day)].dropna(subset=["cm_chg", "chg"])
         if pd.notna(cm_chg) and len(fit) >= 30:
             slope, icept = np.polyfit(fit["cm_chg"], fit["chg"], 1)
             resid = fit["chg"] - (icept + slope * fit["cm_chg"])
             c = lc + (icept + slope * cm_chg) / 100
-            out.update(raw_central=c, raw_low=c + resid.quantile(.25) / 100, raw_high=c + resid.quantile(.75) / 100,
-                       method=f"last cut-off + {slope:.2f} x call-rate change")
+            low, high = c + resid.quantile(.25) / 100, c + resid.quantile(.75) / 100
+            method = f"last cut-off + {slope:.2f} x call-rate change"
         else:
             ch = bl[(bl["auc_day"] < day) & (bl["auc_day"] >= lo_day)]["chg"].dropna()
             if len(ch) < 3:
                 return out
             q = ch.quantile([.25, .5, .75])
-            out.update(raw_central=lc + q[.5] / 100, raw_low=lc + q[.25] / 100, raw_high=lc + q[.75] / 100,
-                       method="last cut-off + typical change")
+            c = lc + q[.5] / 100
+            low, high = lc + q[.25] / 100, lc + q[.75] / 100
+            method = "last cut-off + typical change"
+
+        # Convergence term: the change-based estimate above assumes a gradual, typically-sized
+        # move, and badly underreacts when the call rate's LEVEL has jumped far from the last
+        # cut-off - exactly what happened in Dec 2026 (call rate ~9.3-9.4% while bills were still
+        # clearing ~8.3-8.5%, and the actual cutoffs landed at ~9.1-9.15%, much closer to the call
+        # rate than to the momentum estimate). Blend toward the current call-rate level itself so
+        # a genuine level-shift gets picked up faster than the slope alone would allow.
+        if pd.notna(cm_now):
+            c_new = (1 - CONVERGENCE_WEIGHT) * c + CONVERGENCE_WEIGHT * cm_now
+            shift = c_new - c
+            c, low, high = c_new, low + shift, high + shift
+            method += f" (blended {CONVERGENCE_WEIGHT:.0%} toward current call-rate level)"
+
+        out.update(raw_central=c, raw_low=low, raw_high=high, method=method)
         return out
 
     out["method"] = "floating rate: no forecast"
