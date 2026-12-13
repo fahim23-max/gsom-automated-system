@@ -74,12 +74,16 @@ FORMATS = {
 # ---------------------------------------------------------------- SQL
 SQL = {
     "call_money": text("""
-        INSERT INTO public.bb_call_money
-        ("Data_Date","Product","Maturity","Amount_Cr","Highest","Lowest","Avg_Rate","Deals")
-        VALUES (:d,:product,:maturity,:amount,:high,:low,:avg,:deals)
-        ON CONFLICT ("Data_Date","Product","Maturity") DO UPDATE SET
-          "Amount_Cr"=EXCLUDED."Amount_Cr","Highest"=EXCLUDED."Highest","Lowest"=EXCLUDED."Lowest",
-          "Avg_Rate"=EXCLUDED."Avg_Rate","Deals"=EXCLUDED."Deals";
+        INSERT INTO public.call_money
+        (data_date, product, maturity_days, amount_cr, rate_high, rate_low, rate_avg, deals, scraped_at)
+        VALUES (:d, :product, :maturity_days, :amount, :high, :low, :avg, :deals, now())
+        ON CONFLICT (data_date, product, maturity_days) DO UPDATE SET
+          amount_cr = EXCLUDED.amount_cr,
+          rate_high = EXCLUDED.rate_high,
+          rate_low = EXCLUDED.rate_low,
+          rate_avg = EXCLUDED.rate_avg,
+          deals = EXCLUDED.deals,
+          scraped_at = EXCLUDED.scraped_at;
     """),
     "ref_rate": text("""
         INSERT INTO public.bb_money_market_ref
@@ -111,10 +115,19 @@ LOG_SQL = text("""
 """)
 
 
+def _maturity_days(text_val):
+    """'1 Day(/s)' -> 1, '105 Day(/s)' -> 105."""
+    m = re.search(r"(\d+)", str(text_val))
+    return int(m.group(1)) if m else None
+
+
 def upsert(key, rows):
-    if rows:
-        with engine.begin() as conn:
-            conn.execute(SQL[key], rows)
+    if not rows:
+        return
+    if key == "call_money":
+        rows = [dict(r, maturity_days=_maturity_days(r["maturity"])) for r in rows]
+    with engine.begin() as conn:
+        conn.execute(SQL[key], rows)
 
 
 def log_done(key, d, n):
