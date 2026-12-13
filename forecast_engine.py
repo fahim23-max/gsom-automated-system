@@ -307,8 +307,23 @@ def _same_auction(a, b):
         (-2 <= (pd.Timestamp(b["auction_date"]) - pd.Timestamp(a["auction_date"])).days <= 3)
 
 
+def _same_calendar_auction(a, b):
+    """Stricter than _same_auction: exact auction-day match. Bills auction twice a week on the
+    same tenor, so _same_auction's multi-day tolerance (meant for matching one auction's own
+    records across data sources) would wrongly treat two different same-tenor auctions a few
+    days apart as the same one - this is used instead wherever both sides are calendar/forecast
+    rows that should share the exact same real auction date."""
+    return (a["kind"] == b["kind"]) and \
+        ((a["isin"] == b["isin"]) if isinstance(a.get("isin"), str) and isinstance(b.get("isin"), str)
+         else a["tenor"] == b["tenor"]) and \
+        pd.Timestamp(a["auction_date"]).normalize() == pd.Timestamp(b["auction_date"]).normalize()
+
+
 def build_log(P, cal, old_log, today):
-    """Back-test history + frozen live forecasts + fresh forecasts for upcoming calendar auctions."""
+    """Back-test history + locked (result-known) forecasts + fresh forecasts for auctions
+    whose result isn't published yet - which includes today's auction, not just future ones.
+    A forecast only truly locks once its actual result has landed (attach_actuals below);
+    until then it keeps recomputing with the latest data, since nothing has been "peeked at"."""
     today = pd.Timestamp(today).normalize()
     bt = score(backtest(P))
     frozen = pd.DataFrame(columns=LOG_COLS)
@@ -316,22 +331,36 @@ def build_log(P, cal, old_log, today):
         ol = old_log.copy()
         ol["auction_date"] = pd.to_datetime(ol["auction_date"]).astype("datetime64[ns]")
         frozen = ol[(ol["source"] == "live") & (ol["auction_date"] <= today)]
-    history = pd.concat([bt, frozen], ignore_index=True)
+    frozen = attach_actuals(frozen, P) if len(frozen) else frozen
+    settled = frozen[frozen["actual_cutoff"].notna()] if len(frozen) else frozen
+    still_open = frozen[frozen["actual_cutoff"].isna()] if len(frozen) else frozen
+    history = pd.concat([bt, settled], ignore_index=True)
 
+    # Recompute anything whose result isn't known yet: genuinely future auctions, plus
+    # recent ones (generous 14-day lookback) that have passed but haven't been published yet.
     live = pd.DataFrame(columns=LOG_COLS)
     if cal is not None and len(cal):
         c = cal.copy()
         c["auction_date"] = pd.to_datetime(c["auction_date"]).astype("datetime64[ns]")
-        c = c[c["auction_date"] > today]
+        c = c[c["auction_date"] >= today - pd.Timedelta(days=14)]
         if len(c):
             live = forecast_calendar(c, P, history)
             live["source"] = "live"
             live["logged_at"] = pd.Timestamp.now(tz="Asia/Dhaka").tz_localize(None)
             live["actual_cutoff"] = np.nan
             live["accepted_cr"] = np.nan
+            if len(settled):
+                dup = live.apply(lambda r: any(_same_calendar_auction(r, s) for _, s in settled.iterrows()), axis=1)
+                live = live[~dup]
 
-    frozen = attach_actuals(frozen, P) if len(frozen) else frozen
-    keep_live = pd.concat([frozen, live], ignore_index=True)
+    # Safety net: if a still-open row from before isn't covered by a fresh recompute just now
+    # (e.g. it fell outside the calendar, or the calendar table doesn't have it any more),
+    # keep its last known value rather than silently dropping it.
+    if len(still_open) and len(live):
+        covered = still_open.apply(lambda s: any(_same_calendar_auction(l, s) for _, l in live.iterrows()), axis=1)
+        still_open = still_open[~covered]
+
+    keep_live = pd.concat([settled, live, still_open], ignore_index=True)
     if len(keep_live):
         dup = bt.apply(lambda b: any(_same_auction(l, b) for _, l in keep_live.iterrows()), axis=1)
         bt = bt[~dup]
