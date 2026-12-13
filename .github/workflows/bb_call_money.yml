@@ -1,0 +1,59 @@
+name: BB Call Money Rate (daily)
+
+# Collects Bangladesh Bank's overnight call money rate into public.call_money.
+# This specific page is NOT bot-blocked for GitHub's cloud runners (unlike ref_rate/repo),
+# so it can run here safely and automatically, same as the GSOM scrapers.
+
+on:
+  schedule:
+    - cron: '15 4,8,12 * * 0,1,2,3,4'   # 10:15 AM, 2:15 PM, 6:15 PM BST, Sun-Thu (Bangladesh business days)
+  workflow_dispatch:
+
+concurrency:
+  group: bb-call-money
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install sqlalchemy "psycopg[binary]" beautifulsoup4 playwright
+          playwright install --with-deps chromium
+
+      - name: Fetch latest call money rate
+        run: python bb_market_scraper.py --mode latest --pages call_money
+
+      - name: Keep the schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          WF=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${WF}/enable" || echo "keep-alive call failed (ignored)"
+
+      - name: Upload debug snapshot (only if it failed)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: call-money-debug
+          path: debug_output/
+          if-no-files-found: ignore
