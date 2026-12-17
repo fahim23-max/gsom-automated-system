@@ -1074,20 +1074,24 @@ try:
             rc = load_curve_sql("SELECT * FROM public.bond_rich_cheap WHERE curve_date = :d", {"d": d_sel})
             rc["curve_date"] = rc["curve_date"].astype(str)
             st.caption("Spread = market yield − curve yield at the same remaining maturity. "
-                       "Red (positive) = cheap, yields more than the curve. Blue (negative) = rich, yields less.")
+                       "Red (positive) = cheap, yields more than the curve. Blue (negative) = rich, yields less. "
+                       "Pred. Next-Day Yield blends today's spread toward (or away from) the curve using how much "
+                       "spreads have historically closed overnight — not a guarantee, just the model's best estimate.")
             st.altair_chart(alt.Chart(rc).mark_circle(size=70, opacity=0.8).encode(
                 x=alt.X("remmat:Q", title="Remaining maturity (years)"),
                 y=alt.Y("spread_bp:Q", title="Spread to curve (bp)"),
                 color=alt.condition("datum.spread_bp > 0", alt.value("#dc2626"), alt.value("#2563eb")),
                 tooltip=[alt.Tooltip("name:N", title="Security"), "isin", alt.Tooltip("remmat:Q", format=".2f", title="Rem. mat."),
                          "coupon", alt.Tooltip("yield:Q", title="Market yield"), alt.Tooltip("fit_yield:Q", title="Curve yield"),
-                         alt.Tooltip("spread_bp:Q", title="Spread bp"), alt.Tooltip("outstandingmn:Q", title="Outstanding (mn)")],
+                         alt.Tooltip("spread_bp:Q", title="Spread bp"), alt.Tooltip("outstandingmn:Q", title="Outstanding (mn)"),
+                         alt.Tooltip("pred_yield:Q", format=".4f", title="Pred. next-day yield")],
             ).properties(height=380), width="stretch")
-            show = rc[["name", "isin", "remmat", "coupon", "yield", "fit_yield", "spread_bp", "outstandingmn"]].copy()
+            show = rc[["name", "isin", "remmat", "coupon", "yield", "fit_yield", "spread_bp", "pred_yield", "outstandingmn"]].copy()
             show["outstandingmn"] = show["outstandingmn"] / 10.0
-            show.columns = ["Securities Name", "ISIN", "Rem. Maturity", "Coupon", "Market Yield", "Curve Yield", "Spread (bp)", "Outstanding (BDT Cr)"]
+            show.columns = ["Securities Name", "ISIN", "Rem. Maturity", "Coupon", "Market Yield", "Curve Yield", "Spread (bp)",
+                             "Pred. Next-Day Yield", "Outstanding (BDT Cr)"]
             fmt = {"Rem. Maturity": "{:.2f}", "Coupon": "{:.2f}%", "Market Yield": "{:.4f}%", "Curve Yield": "{:.4f}%",
-                   "Spread (bp)": "{:+.1f}", "Outstanding (BDT Cr)": "{:,.2f}"}
+                   "Spread (bp)": "{:+.1f}", "Pred. Next-Day Yield": "{:.4f}%", "Outstanding (BDT Cr)": "{:,.2f}"}
             r1, r2 = st.columns(2, gap="large")
             with r1:
                 st.markdown("<div class='bill-header'>Cheapest 15</div>", unsafe_allow_html=True)
