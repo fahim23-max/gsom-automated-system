@@ -1534,6 +1534,8 @@ try:
                         return "Par"
                     return f"Premium (+{diff_bp:.0f}bp)" if diff_bp > 0 else f"Discount ({diff_bp:.0f}bp)"
 
+                if "coupon" not in up.columns:
+                    up["coupon"] = np.nan   # forecast_engine.py on this deploy predates the coupon pass-through
                 up["coupon_show"] = [c if k == "Bond" and pd.notna(c) else "-" for k, c in zip(up["kind"], up["coupon"])]
                 up["prem_disc"] = up.apply(prem_disc, axis=1)
 
