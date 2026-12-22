@@ -1521,6 +1521,22 @@ try:
                 up["curve_show"] = [c if k == "Bond" else "not used for bills" for k, c in zip(up["kind"], up["curve_yield"])]
                 up["call_show"] = [c if k == "Bill" else "not used for bonds" for k, c in zip(up["kind"], up["call_chg_bp"])]
 
+                # Premium/discount: bonds pay a fixed coupon, so whether it sells above or below
+                # par depends on the predicted yield vs that coupon - predicted yield below the
+                # coupon means the bond is worth more than par (premium), above means less (discount).
+                # Bills carry no coupon (they're pure discount instruments by construction, always
+                # priced below face value), so this isn't a meaningful comparison for them - left blank.
+                def prem_disc(r):
+                    if r["kind"] != "Bond" or pd.isna(r.get("coupon")) or pd.isna(r["central"]):
+                        return ""
+                    diff_bp = (r["coupon"] - r["central"]) * 100
+                    if abs(diff_bp) < 1:
+                        return "Par"
+                    return f"Premium (+{diff_bp:.0f}bp)" if diff_bp > 0 else f"Discount ({diff_bp:.0f}bp)"
+
+                up["coupon_show"] = [c if k == "Bond" and pd.notna(c) else "-" for k, c in zip(up["kind"], up["coupon"])]
+                up["prem_disc"] = up.apply(prem_disc, axis=1)
+
                 # WAR forecast for bills: predicted cutoff minus the typical historical gap between
                 # cutoff and WAR for that tenor - reuses the cutoff model (including its call-rate
                 # sensitivity) rather than fitting a separate model from the small amount of WAR
@@ -1550,15 +1566,17 @@ try:
                 st.markdown(fmt_table(
                     up,
                     ["date_str", "kind", "tenor", "isin_show", "rem_yrs", "notified_cr", "naive", "market_yield",
-                     "curve_show", "call_show", "bias_bp", "low", "central", "high", "war_central"],
+                     "curve_show", "call_show", "bias_bp", "low", "central", "high", "war_central", "coupon_show",
+                     "prem_disc"],
                     ["Auction Date", "Type", "Tenor", "ISIN", "Rem. Yrs", "Notified (Cr)", "Last Cut-off %",
                      "Market Yield %", "Curve %", "Call Rate Chg (bp)", "Learned Adj. (bp)", "Low %", "Central %",
-                     "High %", "War Central %"]), unsafe_allow_html=True)
+                     "High %", "War Central %", "Coupon %", "Premium/Discount"]), unsafe_allow_html=True)
                 st.caption("Last Cut-off = previous auction of the same tenor. Market Yield = the bond's own GSOM yield "
                            "(curve if it did not trade) or, for bills, the GSOM bill yield at that tenor. War Central = "
                            "the cut-off forecast minus the typical historical gap between cut-off and WAR for that "
                            "tenor - bills only, and based on very little WAR history so far, so treat it as rough "
-                           "until more live auctions accumulate.")
+                           "until more live auctions accumulate. Premium/Discount compares the predicted central "
+                           "yield to the bond's own coupon - bills carry no coupon, so this is bonds only.")
                 if cm_rows is not None and len(cm_rows):
                     cm_last = pd.to_datetime(cm_rows["data_date"]).max()
                     if (today - cm_last).days > 4:
