@@ -1452,6 +1452,12 @@ try:
                 cm_rows = load_curve_sql("SELECT data_date, rate_avg FROM public.call_money WHERE product = 'Overnight'")
             except Exception:
                 cm_rows = None
+            try:
+                war = load_curve_sql("SELECT issue_date, tenor, weighted_avg_yield FROM public.treasury_war")
+                war["issue_date"] = pd.to_datetime(war["issue_date"])
+                war["tenor_norm"] = war["tenor"].str.lower()
+            except Exception:
+                war = pd.DataFrame(columns=["issue_date", "tenor_norm", "weighted_avg_yield"])
             P = fe.prepare(curve, load_curve_sql("SELECT * FROM public.auction_vs_curve"), cm_rows)
             today = pd.Timestamp.now(tz="Asia/Dhaka").tz_localize(None).normalize()
 
@@ -1542,12 +1548,17 @@ try:
                 d["date_str"] = d["auction_date"].dt.strftime("%d %b %Y")
                 d["inside"] = np.where(d["in_band"] == 1, "✓", "✗")
                 d["record"] = d["source"].map({"live": "Live", "back-test": "Back-test"})
+                d["tenor_norm"] = d["tenor"].str.lower()
+                d = d.merge(war[["issue_date", "tenor_norm", "weighted_avg_yield"]],
+                            left_on=["auction_date", "tenor_norm"], right_on=["issue_date", "tenor_norm"], how="left")
                 st.markdown(fmt_table(
                     d,
-                    ["date_str", "kind", "tenor", "isin", "low", "central", "high", "actual_cutoff", "miss_bp", "inside",
-                     "naive_miss_bp", "record"],
-                    ["Auction Date", "Type", "Tenor", "ISIN", "Low %", "Central %", "High %", "Actual %", "Miss (bp)",
-                     "In Band", "Last Cut-off Rule Miss (bp)", "Record"]), unsafe_allow_html=True)
+                    ["date_str", "kind", "tenor", "isin", "low", "central", "high", "actual_cutoff", "weighted_avg_yield",
+                     "miss_bp", "inside", "naive_miss_bp", "record"],
+                    ["Auction Date", "Type", "Tenor", "ISIN", "Low %", "Central %", "High %", "Actual %", "WAR %",
+                     "Miss (bp)", "In Band", "Last Cut-off Rule Miss (bp)", "Record"]), unsafe_allow_html=True)
+                st.caption("WAR = Weighted Average Rate across all accepted bids (from Bangladesh Bank's auction "
+                           "press release). T-bills only for now; blank for bonds and for auctions before this was added.")
 
                 # scorecard
                 st.markdown("#### 📊 Scorecard")
