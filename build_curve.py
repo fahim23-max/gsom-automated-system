@@ -93,8 +93,27 @@ rich_cheap.columns = [c.lower() for c in rich_cheap.columns]
 # partly fade back toward the curve from one trading day to the next. Fit how much, pooled
 # across every bond and date (too little history for any one ISIN to fit on its own), then use
 # it to predict tomorrow's market yield for every row: predicted yield = today's curve fit +
-# predicted next-day spread. This mirrors the same "fit a slope on history, sanity-check against
-# naive baselines, fall back if there isn't enough data yet" approach used for the bill forecasts.
+# predicted next-day spread.
+#
+# Liquidity tag: a bond's spread doesn't move in a vacuum - under tight call money, cheap bonds
+# tend to get cheaper and rich ones richer (same mechanism behind the bond-auction liquidity
+# adjustment in forecast_engine.py), so the call-money level as of today is added as a second
+# regressor alongside today's spread. Its own coefficient is only trusted if it's statistically
+# significant (|t|>2) on top of the persistence term - an in-sample RMSE-vs-baseline comparison
+# doesn't work here (OLS always fits in-sample at least as well as either naive baseline by
+# construction, even on pure noise), so a proper t-statistic is used instead, same fix as the
+# bond-auction liquidity adjustment.
+def _ols_with_tstats(X, y):
+    n, k = X.shape
+    XtX_inv = np.linalg.pinv(X.T @ X)
+    beta = XtX_inv @ X.T @ y
+    resid = y - X @ beta
+    dof = n - k
+    sigma2 = np.sum(resid ** 2) / dof if dof > 0 else np.inf
+    se = np.sqrt(np.clip(np.diag(XtX_inv) * sigma2, 0, None))
+    t = np.divide(beta, se, out=np.zeros_like(beta), where=se > 0)
+    return beta, t
+
 rc_sorted = rich_cheap.sort_values(["isin", "curve_date"]).copy()
 rc_sorted["next_spread_bp"] = rc_sorted.groupby("isin")["spread_bp"].shift(-1)
 rc_sorted["next_curve_date"] = rc_sorted.groupby("isin")["curve_date"].shift(-1)
@@ -103,22 +122,54 @@ rc_sorted["next_curve_date"] = rc_sorted.groupby("isin")["curve_date"].shift(-1)
 gap_days = (pd.to_datetime(rc_sorted["next_curve_date"]) - pd.to_datetime(rc_sorted["curve_date"])).dt.days
 pairs = rc_sorted[gap_days.between(1, 4) & rc_sorted["next_spread_bp"].notna()]
 
+cm = pd.read_sql("SELECT data_date, rate_avg FROM public.call_money WHERE product = 'Overnight'", engine)
+cm["data_date"] = pd.to_datetime(cm["data_date"])
+cm = cm.dropna().sort_values("data_date").reset_index(drop=True)
+
+def cm_before(d):
+    """Most recent call-money reading on or before date d (no future leak)."""
+    d = pd.Timestamp(d)
+    i = cm["data_date"].searchsorted(d, side="right") - 1
+    return float(cm["rate_avg"].iloc[i]) if i >= 0 and len(cm) else np.nan
+
 MIN_PAIRS_FOR_FIT = 30
+MIN_PAIRS_FOR_LIQ = 60       # need more data before trusting a second regressor
+beta_liq = 0.0
+cm_mean = np.nan
 if len(pairs) >= MIN_PAIRS_FOR_FIT:
     x, y = pairs["spread_bp"].values, pairs["next_spread_bp"].values
     beta, alpha = np.polyfit(x, y, 1)
-    # sanity-check the fitted line against two naive baselines before trusting it
     rmse_fit = np.sqrt(np.mean((y - (alpha + beta * x)) ** 2))
     rmse_persist = np.sqrt(np.mean((y - x) ** 2))      # "tomorrow's spread = today's" (beta=1, alpha=0)
     rmse_revert = np.sqrt(np.mean((y - 0) ** 2))       # "tomorrow it's back at fair value" (beta=0)
     print(f"next-day spread fit: beta={beta:.3f} alpha={alpha:.2f}bp  n={len(pairs)}  "
           f"RMSE fit={rmse_fit:.1f}bp vs persist={rmse_persist:.1f}bp vs full-reversion={rmse_revert:.1f}bp")
+
+    if len(pairs) >= MIN_PAIRS_FOR_LIQ and len(cm):
+        cm_vals = pairs["curve_date"].map(cm_before)
+        mask = cm_vals.notna()
+        if mask.sum() >= MIN_PAIRS_FOR_LIQ:
+            cm_mean = float(cm_vals[mask].mean())
+            X = np.column_stack([np.ones(mask.sum()), x[mask.values], cm_vals[mask].values - cm_mean])
+            (alpha2, beta2, beta_liq2), tstats = _ols_with_tstats(X, y[mask.values])
+            if abs(tstats[2]) > 2:
+                alpha, beta, beta_liq = alpha2, beta2, beta_liq2
+                print(f"  + liquidity tag: {beta_liq:+.2f}bp per 1pt call rate above avg "
+                      f"{cm_mean:.2f}% (t={tstats[2]:.2f}, n={mask.sum()}) - kept")
+            else:
+                print(f"  liquidity term tested (t={tstats[2]:.2f}, n={mask.sum()}) - not significant, dropped")
 else:
     beta, alpha = 1.0, 0.0   # not enough paired history yet: fall back to "spread persists unchanged"
     print(f"next-day spread fit: only {len(pairs)} paired observations (<{MIN_PAIRS_FOR_FIT}) - "
           f"using naive persistence (beta=1, alpha=0) until more history accumulates")
 
-rich_cheap["pred_spread_bp"] = (alpha + beta * rich_cheap["spread_bp"]).round(1)
+if beta_liq and len(cm):
+    rich_cheap["cm_now"] = rich_cheap["curve_date"].map(cm_before)
+    liq_shift = np.where(rich_cheap["cm_now"].notna(), beta_liq * (rich_cheap["cm_now"] - cm_mean), 0.0)
+else:
+    liq_shift = 0.0
+
+rich_cheap["pred_spread_bp"] = (alpha + beta * rich_cheap["spread_bp"] + liq_shift).round(1)
 rich_cheap["pred_yield"] = (rich_cheap["fit_yield"] + rich_cheap["pred_spread_bp"] / 100).round(4)
 
 # ---------------------------------------------------------------- auctions
