@@ -1520,15 +1520,45 @@ try:
                 up["isin_show"] = [i if isinstance(i, str) and i else "new issue" for i in up["isin"]]
                 up["curve_show"] = [c if k == "Bond" else "not used for bills" for k, c in zip(up["kind"], up["curve_yield"])]
                 up["call_show"] = [c if k == "Bill" else "not used for bonds" for k, c in zip(up["kind"], up["call_chg_bp"])]
+
+                # WAR forecast for bills: predicted cutoff minus the typical historical gap between
+                # cutoff and WAR for that tenor - reuses the cutoff model (including its call-rate
+                # sensitivity) rather than fitting a separate model from the small amount of WAR
+                # history collected so far. The gap itself is re-estimated from whatever WAR data
+                # exists, so it recalibrates automatically as more live auctions accumulate.
+                war_fc = pd.DataFrame(columns=["war_central"])
+                if len(war) and flog is not None and len(flog):
+                    fl = flog[flog["actual_cutoff"].notna()].copy()
+                    fl["tenor_norm"] = fl["tenor"].str.lower()
+                    spread_hist = fl.merge(war[["issue_date", "tenor_norm", "weighted_avg_yield"]],
+                                            left_on=["auction_date", "tenor_norm"], right_on=["issue_date", "tenor_norm"])
+                    spread_hist["gap_bp"] = (spread_hist["actual_cutoff"] - spread_hist["weighted_avg_yield"]) * 100
+                    gap_by_tenor = spread_hist.groupby("tenor_norm")["gap_bp"].median()
+                    gap_overall = spread_hist["gap_bp"].median() if len(spread_hist) else np.nan
+                    n_by_tenor = spread_hist.groupby("tenor_norm")["gap_bp"].size()
+
+                    def war_gap(tenor_norm):
+                        if tenor_norm in gap_by_tenor.index:
+                            return gap_by_tenor[tenor_norm], int(n_by_tenor[tenor_norm])
+                        return gap_overall, 0
+
+                    gaps = up["tenor"].str.lower().map(lambda t: war_gap(t)[0])
+                    up["war_central"] = np.where(up["kind"] == "Bill", up["central"] - gaps / 100, np.nan)
+                else:
+                    up["war_central"] = np.nan
+
                 st.markdown(fmt_table(
                     up,
                     ["date_str", "kind", "tenor", "isin_show", "rem_yrs", "notified_cr", "naive", "market_yield",
-                     "curve_show", "call_show", "bias_bp", "low", "central", "high"],
+                     "curve_show", "call_show", "bias_bp", "low", "central", "high", "war_central"],
                     ["Auction Date", "Type", "Tenor", "ISIN", "Rem. Yrs", "Notified (Cr)", "Last Cut-off %",
                      "Market Yield %", "Curve %", "Call Rate Chg (bp)", "Learned Adj. (bp)", "Low %", "Central %",
-                     "High %"]), unsafe_allow_html=True)
+                     "High %", "War Central %"]), unsafe_allow_html=True)
                 st.caption("Last Cut-off = previous auction of the same tenor. Market Yield = the bond's own GSOM yield "
-                           "(curve if it did not trade) or, for bills, the GSOM bill yield at that tenor.")
+                           "(curve if it did not trade) or, for bills, the GSOM bill yield at that tenor. War Central = "
+                           "the cut-off forecast minus the typical historical gap between cut-off and WAR for that "
+                           "tenor - bills only, and based on very little WAR history so far, so treat it as rough "
+                           "until more live auctions accumulate.")
                 if cm_rows is not None and len(cm_rows):
                     cm_last = pd.to_datetime(cm_rows["data_date"]).max()
                     if (today - cm_last).days > 4:
