@@ -94,6 +94,7 @@ def prepare(curve, hist, call_money=None):
     bills["cm_chg"] = bills.groupby("bucket")["cm"].diff() * 100
     bonds = h[(h["kind"] == "Bond") & h["cutoff_vs_curve_bp"].notna()].copy()
     bonds["band"] = bonds["rem_yrs"].map(band_of)
+    bonds["cm"] = [_cm_before(cm, d) for d in bonds["auc_day"]]
     return dict(curve=c, hist=h, cm=cm, bills=bills, bonds=bonds)
 
 
@@ -138,8 +139,42 @@ def raw_forecast(kind, tenor, rem_yrs, day, P):
             return out
         cy = float(ns_yield(rem_yrs, cv))
         q = past.quantile([.25, .5, .75])
-        out.update(curve_date=cv["curve_date"], curve_yield=cy, raw_central=cy + q[.5] / 100,
-                   raw_low=cy + q[.25] / 100, raw_high=cy + q[.75] / 100, method="curve + typical spread")
+        c, low, high = cy + q[.5] / 100, cy + q[.25] / 100, cy + q[.75] / 100
+        method = "curve + typical spread"
+
+        # Liquidity adjustment: the typical-spread baseline above is purely historical - no
+        # sensitivity to CURRENT liquidity conditions. A bond auction during a liquidity squeeze
+        # (high call money, like Dec 2026) tends to clear wider than that history-only baseline
+        # suggests, the same gap the bills method had before its convergence fix. There are too
+        # few bond auctions per maturity band to fit a per-band sensitivity reliably, so pool ALL
+        # historical bond auctions to estimate one shared sensitivity of spread to the call-money
+        # level, then shift this band's own typical-spread baseline by how far current liquidity
+        # sits from the average liquidity baked into that baseline's own historical window.
+        asof = min(pd.Timestamp(day), pd.Timestamp.now(tz="Asia/Dhaka").tz_localize(None).normalize())
+        cm_now = _cm_before(P["cm"], asof)
+        pool = b[(b["auc_day"] < day) & (b["auc_day"] >= lo_day)].dropna(subset=["cm", "cutoff_vs_curve_bp"])
+        MIN_LIQ_N = 20
+        if pd.notna(cm_now) and len(pool) >= MIN_LIQ_N:
+            x, y = pool["cm"].values, pool["cutoff_vs_curve_bp"].values
+            slope, icept = np.polyfit(x, y, 1)
+            resid = y - (icept + slope * x)
+            n = len(x)
+            # standard error of the slope, then its t-statistic - an in-sample RMSE comparison
+            # against the flat-mean baseline doesn't work here: OLS always fits in-sample at least
+            # as well as the mean by construction, even on pure noise, so that check would let a
+            # spurious slope through. Requiring the slope to be statistically significant (|t|>2,
+            # roughly 95%) is what actually guards against mistaking noise for a real relationship.
+            sse = np.sum(resid ** 2)
+            sxx = np.sum((x - x.mean()) ** 2)
+            se_slope = np.sqrt((sse / (n - 2)) / sxx) if n > 2 and sxx > 0 else np.inf
+            t_stat = slope / se_slope if se_slope > 0 else 0
+            cm_avg = float(x.mean())
+            if abs(t_stat) > 2:
+                shift = slope * (cm_now - cm_avg) / 100
+                c, low, high = c + shift, low + shift, high + shift
+                method += f" (liquidity-adjusted {slope:+.1f}bp per 1pt call rate, now {cm_now:.2f}% vs avg {cm_avg:.2f}%)"
+
+        out.update(curve_date=cv["curve_date"], curve_yield=cy, raw_central=c, raw_low=low, raw_high=high, method=method)
         return out
 
     if kind == "Bill":
