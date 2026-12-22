@@ -49,6 +49,14 @@ jobs:
         continue-on-error: true
         run: python scraper_treasury_daily.py
 
+      # Weighted Average Rate isn't on the results page above - it's only in BB's per-auction
+      # press-release PDFs. T-bills only for now (bond press releases use a different layout
+      # that hasn't been confirmed yet).
+      - name: Collect Weighted Average Rate (T-bills)
+        id: war
+        continue-on-error: true
+        run: python scraper_treasury_war.py
+
       # Reads Bangladesh Bank's auction calendar page and adds upcoming T-bill / T-bond auctions
       # (date, tenor, notified amount) to public.notified_amounts, so they get forecasts automatically.
       - name: Update upcoming auction calendar
@@ -81,7 +89,7 @@ jobs:
           gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${WF}/enable" || echo "keep-alive call failed (ignored)"
 
       - name: Fail the run if any step failed
-        if: steps.auctions.outcome == 'failure' || steps.calendar.outcome == 'failure' || steps.curve.outcome == 'failure'
+        if: steps.auctions.outcome == 'failure' || steps.war.outcome == 'failure' || steps.calendar.outcome == 'failure' || steps.curve.outcome == 'failure'
         run: |
-          echo "auctions=${{ steps.auctions.outcome }}  calendar=${{ steps.calendar.outcome }}  curve=${{ steps.curve.outcome }}"
+          echo "auctions=${{ steps.auctions.outcome }}  war=${{ steps.war.outcome }}  calendar=${{ steps.calendar.outcome }}  curve=${{ steps.curve.outcome }}"
           exit 1
