@@ -1,0 +1,31 @@
+name: WAR Source Diagnostic (one-off, manual only)
+
+# One-off diagnostic - does NOT touch the database or write anything. Run it once from the
+# Actions tab (Run workflow) to see how Bangladesh Bank's press-release page actually links to
+# individual auction result PDFs, then paste the full log back to Claude so the real
+# Weighted-Average-Rate scraper can be written against the real page structure.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install requests playwright
+          playwright install --with-deps chromium
+
+      - name: Run diagnostic
+        run: python diagnose_war_source.py
