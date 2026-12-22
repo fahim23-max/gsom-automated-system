@@ -288,7 +288,7 @@ def forecast_calendar(cal, P, log):
         f = forecast_one(r["type"], r["tenor"], r["rem_yrs"], r["auction_date"], P, log)
         rows.append(dict(auction_date=r["auction_date"], kind=r["type"], tenor=norm_tenor(r["tenor"]),
                          isin=r.get("isin") if isinstance(r.get("isin"), str) and r.get("isin") else None,
-                         rem_yrs=r["rem_yrs"], notified_cr=r.get("notified_cr"), **f))
+                         rem_yrs=r["rem_yrs"], notified_cr=r.get("notified_cr"), coupon=r.get("coupon"), **f))
     return pd.DataFrame(rows)
 
 
