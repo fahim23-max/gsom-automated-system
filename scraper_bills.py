@@ -12,6 +12,14 @@ from sqlalchemy import create_engine, text
 URL = "https://gsom.bb.org.bd/index.php/tbill"
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
+# With several worker threads all hitting gsom.bb.org.bd at once, a burst of near-simultaneous
+# requests can trip the site's own rate limiter - seen firsthand on the sibling bond scraper as
+# a 200 response whose body is a "Request Rejected" page instead of the real table. This caps
+# concurrent requests to this host, independent of worker count, and retries a blocked response
+# a couple of times before giving up (a courtesy backoff, not an attempt to evade the block).
+GSOM_CONCURRENCY = threading.Semaphore(2)
+BLOCKED_RETRY_DELAYS = (3, 8)   # seconds to wait before retrying a blocked ("Request Rejected") response
+
 # ---- Date range settings -------------------------------------------------
 # By default the script fills from the day AFTER the last date already stored
 # in the database up to TODAY (Bangladesh time). Nothing to edit each time.
@@ -94,17 +102,27 @@ def scrape_single_date(date_str):
     }
 
     try:
-        time.sleep(0.1)  # Micro-delay per worker to prevent socket saturation
-        resp = session.post(URL, data=payload, headers=headers, timeout=30)
-        if resp.status_code != 200:
-            return date_str, 0, f"http {resp.status_code}"
+        attempts_left = 1 + len(BLOCKED_RETRY_DELAYS)
+        soup = table = None
+        for attempt in range(attempts_left):
+            with GSOM_CONCURRENCY:   # cap how many requests to this host are in flight at once
+                time.sleep(0.1)      # Micro-delay per worker to prevent socket saturation
+                resp = session.post(URL, data=payload, headers=headers, timeout=30)
+            if resp.status_code != 200:
+                return date_str, 0, f"http {resp.status_code}"
 
-        soup = BeautifulSoup(resp.text, 'html.parser')
-        table = soup.find("table", {"class": "table"})
-        if not table or not table.find("tbody"):
+            soup = BeautifulSoup(resp.text, 'html.parser')
+            table = soup.find("table", {"class": "table"})
+            if table and table.find("tbody"):
+                break
             # A 200 with no table usually means either a genuinely empty GSOM page, or a
             # bot-protection/"Request Rejected" page served with a 200 status - those look
-            # identical as a bare row count, so log enough to tell them apart next time.
+            # identical as a bare row count, so retry a couple of times (in case it's the
+            # site's rate limiter reacting to request load rather than an outright IP block)
+            # before giving up and logging enough to tell the two apart.
+            if attempt < len(BLOCKED_RETRY_DELAYS):
+                time.sleep(BLOCKED_RETRY_DELAYS[attempt])
+                continue
             title = soup.title.get_text(strip=True) if soup.title else ""
             return date_str, 0, f"len={len(resp.text)} table_found={table is not None} title='{title[:60]}'"
 
