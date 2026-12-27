@@ -138,6 +138,7 @@ def scrape_date_worker(date_str):
     }
 
     all_records = []
+    diag = []   # only populated when a request comes back empty, to explain [SKIP/EMPTY] in the log
     for cat_name, url in ENDPOINTS.items():
         headers["Referer"] = url
         try:
@@ -146,13 +147,24 @@ def scrape_date_worker(date_str):
             if resp.status_code == 200:
                 recs = parse_table(resp.text, date_str, cat_name)
                 all_records.extend(recs)
+                if not recs:
+                    # A 200 with no table usually means either a genuinely empty GSOM page, or a
+                    # bot-protection/"Request Rejected" page served with a 200 status - those look
+                    # identical as a bare row count, so log enough to tell them apart next time.
+                    soup = BeautifulSoup(resp.text, 'html.parser')
+                    has_table = soup.find("table", {"class": "table"}) is not None
+                    title = soup.title.get_text(strip=True) if soup.title else ""
+                    diag.append(f"{cat_name}: len={len(resp.text)} table_found={has_table} title='{title[:60]}'")
+            else:
+                diag.append(f"{cat_name}: http {resp.status_code}")
         except Exception as e:
+            diag.append(f"{cat_name}: error {e}")
             print(f"[ERROR] {date_str} ({cat_name}): {e}", flush=True)
 
     if all_records:
         upsert_records(all_records)
-        return date_str, len(all_records)
-    return date_str, 0
+        return date_str, len(all_records), None
+    return date_str, 0, " | ".join(diag)
 
 def main():
     # End date = today in Bangladesh time (GitHub Actions servers run in UTC)
@@ -203,12 +215,13 @@ def main():
         futures = {executor.submit(scrape_date_worker, d): d for d in dates}
         for future in concurrent.futures.as_completed(futures):
             completed += 1
-            d_str, row_count = future.result()
+            d_str, row_count, diag = future.result()
             if row_count > 0:
                 total_rows += row_count
                 print(f"[{completed}/{len(dates)}] [OK] {d_str} -> +{row_count} records (BGTB + FRTB)", flush=True)
             else:
-                print(f"[{completed}/{len(dates)}] [SKIP/EMPTY] {d_str}", flush=True)
+                suffix = f"  ({diag})" if diag else ""
+                print(f"[{completed}/{len(dates)}] [SKIP/EMPTY] {d_str}{suffix}", flush=True)
 
     print(f"\nFINISHED! Synced a total of {total_rows} records.", flush=True)
 
