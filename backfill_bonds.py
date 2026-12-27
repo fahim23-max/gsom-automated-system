@@ -14,6 +14,14 @@ ENDPOINTS = {
     "FRTB": "https://gsom.bb.org.bd/index.php/frtb"
 }
 
+# With 6 worker threads x 2 endpoints each, this script can fire up to 12 near-simultaneous
+# requests at gsom.bb.org.bd - a burst that looks like exactly the kind of thing a WAF rate
+# limiter blocks (seen firsthand: a 200 response whose body is a "Request Rejected" page,
+# served instead of the real table, on every endpoint and date in a run). This semaphore caps
+# how many requests to this host are in flight at once, independent of worker count.
+GSOM_CONCURRENCY = threading.Semaphore(2)
+BLOCKED_RETRY_DELAYS = (3, 8)   # seconds to wait before retrying a blocked ("Request Rejected") response
+
 # ---- Date range settings -------------------------------------------------
 # By default the script fills from the day AFTER the last date already stored
 # in the database up to TODAY (Bangladesh time). Nothing to edit each time.
@@ -141,25 +149,37 @@ def scrape_date_worker(date_str):
     diag = []   # only populated when a request comes back empty, to explain [SKIP/EMPTY] in the log
     for cat_name, url in ENDPOINTS.items():
         headers["Referer"] = url
-        try:
-            time.sleep(0.1)  # Micro-throttle per thread to prevent socket saturation
-            resp = session.post(url, data=payload, headers=headers, timeout=30)
-            if resp.status_code == 200:
-                recs = parse_table(resp.text, date_str, cat_name)
-                all_records.extend(recs)
-                if not recs:
+        attempts_left = 1 + len(BLOCKED_RETRY_DELAYS)
+        for attempt in range(attempts_left):
+            try:
+                with GSOM_CONCURRENCY:   # cap how many requests to this host are in flight at once
+                    time.sleep(0.1)      # Micro-throttle per thread to prevent socket saturation
+                    resp = session.post(url, data=payload, headers=headers, timeout=30)
+                if resp.status_code == 200:
+                    recs = parse_table(resp.text, date_str, cat_name)
+                    if recs:
+                        all_records.extend(recs)
+                        break
                     # A 200 with no table usually means either a genuinely empty GSOM page, or a
                     # bot-protection/"Request Rejected" page served with a 200 status - those look
-                    # identical as a bare row count, so log enough to tell them apart next time.
+                    # identical as a bare row count, so log enough to tell them apart, and retry a
+                    # couple of times (with a short wait) in case it's the site's rate limiter
+                    # reacting to a burst of concurrent requests rather than an outright IP block.
                     soup = BeautifulSoup(resp.text, 'html.parser')
                     has_table = soup.find("table", {"class": "table"}) is not None
                     title = soup.title.get_text(strip=True) if soup.title else ""
-                    diag.append(f"{cat_name}: len={len(resp.text)} table_found={has_table} title='{title[:60]}'")
-            else:
-                diag.append(f"{cat_name}: http {resp.status_code}")
-        except Exception as e:
-            diag.append(f"{cat_name}: error {e}")
-            print(f"[ERROR] {date_str} ({cat_name}): {e}", flush=True)
+                    diag_msg = f"{cat_name}: len={len(resp.text)} table_found={has_table} title='{title[:60]}'"
+                    if attempt < len(BLOCKED_RETRY_DELAYS):
+                        time.sleep(BLOCKED_RETRY_DELAYS[attempt])
+                        continue
+                    diag.append(diag_msg)
+                else:
+                    diag.append(f"{cat_name}: http {resp.status_code}")
+                    break
+            except Exception as e:
+                diag.append(f"{cat_name}: error {e}")
+                print(f"[ERROR] {date_str} ({cat_name}): {e}", flush=True)
+                break
 
     if all_records:
         upsert_records(all_records)
