@@ -82,16 +82,19 @@ def prepare(curve, hist, call_money=None):
                          np.where(h["securities_name"].astype(str).str.contains("FRT"), "FRTB", "Bond"))
     h = h.sort_values("auc_day").reset_index(drop=True)
 
-    cm = pd.DataFrame(columns=["data_date", "rate_avg"])
+    cm = pd.DataFrame(columns=["data_date", "rate_avg", "amount_cr"])
     if call_money is not None and len(call_money):
-        cm = call_money[["data_date", "rate_avg"]].copy()
+        cols = ["data_date", "rate_avg"] + (["amount_cr"] if "amount_cr" in call_money.columns else [])
+        cm = call_money[cols].copy()
         cm["data_date"] = pd.to_datetime(cm["data_date"]).astype("datetime64[ns]")
-        cm = cm.dropna().sort_values("data_date").reset_index(drop=True)
+        cm = cm.dropna(subset=["data_date", "rate_avg"]).sort_values("data_date").reset_index(drop=True)
 
     bills = h[h["kind"] == "Bill"].copy()
     bills["chg"] = bills.groupby("bucket")["cut_off_yield"].diff() * 100
     bills["cm"] = [_cm_before(cm, d) for d in bills["auc_day"]]
     bills["cm_chg"] = bills.groupby("bucket")["cm"].diff() * 100
+    bills["vol"] = [_vol_before(cm, d) for d in bills["auc_day"]]
+    bills["vol_chg"] = bills.groupby("bucket")["vol"].diff()
     bonds = h[(h["kind"] == "Bond") & h["cutoff_vs_curve_bp"].notna()].copy()
     bonds["band"] = bonds["rem_yrs"].map(band_of)
     bonds["cm"] = [_cm_before(cm, d) for d in bonds["auc_day"]]
@@ -112,6 +115,38 @@ def _cm_before(cm, day):
     if (pd.Timestamp(day) - found_date).days > CM_MAX_AGE_DAYS:
         return np.nan
     return float(cm["rate_avg"].iloc[i])
+
+
+def _vol_before(cm, day):
+    """Same lookup as _cm_before, but for call-money transaction volume (amount_cr)."""
+    if cm is None or not len(cm) or "amount_cr" not in cm.columns:
+        return np.nan
+    i = cm["data_date"].searchsorted(day) - 1
+    if i < 0:
+        return np.nan
+    found_date = cm["data_date"].iloc[i]
+    if (pd.Timestamp(day) - found_date).days > CM_MAX_AGE_DAYS:
+        return np.nan
+    return float(cm["amount_cr"].iloc[i])
+
+
+def _ols_with_tstats(X, y):
+    """Multivariate OLS with per-coefficient t-statistics (no scipy dependency).
+
+    Used instead of an in-sample RMSE-vs-baseline comparison: OLS always fits in-sample at
+    least as well as a simpler baseline by construction, even on pure noise, so that kind of
+    check can't tell a real relationship from one that is not there. A coefficient's own t-stat
+    (|t|>2, roughly 95%) is what actually distinguishes the two.
+    """
+    n, k = X.shape
+    XtX_inv = np.linalg.pinv(X.T @ X)
+    beta = XtX_inv @ X.T @ y
+    resid = y - X @ beta
+    dof = n - k
+    sigma2 = np.sum(resid ** 2) / dof if dof > 0 else np.inf
+    se = np.sqrt(np.clip(np.diag(XtX_inv) * sigma2, 0, None))
+    t = np.divide(beta, se, out=np.zeros_like(beta), where=se > 0)
+    return beta, t
 
 
 def _curve_before(curve, day):
@@ -201,6 +236,28 @@ def raw_forecast(kind, tenor, rem_yrs, day, P):
             c = lc + (icept + slope * cm_chg) / 100
             low, high = c + resid.quantile(.25) / 100, c + resid.quantile(.75) / 100
             method = f"last cut-off + {slope:.2f} x call-rate change"
+
+            # Call-money VOLUME, alongside its rate: a given rate change on a deep/liquid trading
+            # day tends to carry through less than the same rate change on a thin one - tested
+            # pooled across all bill auctions (122 pairs as of Dec 2026) with a plain rate-change
+            # model as the baseline, volume came out significant on top of it (t~-3.4 for the
+            # change in volume), with a sensible sign (more volume -> smaller cutoff move). Only
+            # trusted here if it's similarly significant (|t|>2) on THIS tenor's own fit window -
+            # not just assumed from the pooled test above.
+            vol_now = _vol_before(P["cm"], asof)
+            vol_chg = (vol_now - p["vol"]) if pd.notna(vol_now) and pd.notna(p.get("vol")) else np.nan
+            fit2 = fit.dropna(subset=["vol_chg"])
+            MIN_FOR_VOL = 40
+            if pd.notna(vol_chg) and len(fit2) >= MIN_FOR_VOL:
+                X = np.column_stack([np.ones(len(fit2)), fit2["cm_chg"].values, fit2["vol_chg"].values])
+                beta2, tstats2 = _ols_with_tstats(X, fit2["chg"].values)
+                if abs(tstats2[2]) > 2:
+                    a2, slope2, vol_beta = beta2
+                    resid2 = fit2["chg"].values - (a2 + slope2 * fit2["cm_chg"].values + vol_beta * fit2["vol_chg"].values)
+                    c = lc + (a2 + slope2 * cm_chg + vol_beta * vol_chg) / 100
+                    low, high = c + np.percentile(resid2, 25) / 100, c + np.percentile(resid2, 75) / 100
+                    method = (f"last cut-off + {slope2:.2f} x call-rate change "
+                              f"+ {vol_beta:+.4f} x call-volume change (crore)")
         else:
             ch = bl[(bl["auc_day"] < day) & (bl["auc_day"] >= lo_day)]["chg"].dropna()
             if len(ch) < 3:
