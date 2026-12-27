@@ -1458,7 +1458,11 @@ try:
                 war["tenor_norm"] = war["tenor"].str.lower()
             except Exception:
                 war = pd.DataFrame(columns=["issue_date", "tenor_norm", "weighted_avg_yield"])
-            P = fe.prepare(curve, load_curve_sql("SELECT * FROM public.auction_vs_curve"), cm_rows)
+            try:
+                pol_rows = load_curve_sql("SELECT effective_date, repo_rate, slf_rate, sdf_rate FROM public.policy_rates")
+            except Exception:
+                pol_rows = None
+            P = fe.prepare(curve, load_curve_sql("SELECT * FROM public.auction_vs_curve"), cm_rows, pol_rows)
             today = pd.Timestamp.now(tz="Asia/Dhaka").tz_localize(None).normalize()
 
             st.caption("How the forecast learns: each forecast is saved before the auction and compared with the result. "
