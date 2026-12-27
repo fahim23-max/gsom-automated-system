@@ -41,6 +41,15 @@ CONVERGENCE_WEIGHT = 0.5    # Bill forecasts only: how much to blend the momentu
                             # accumulated to backtest this weight rather than reverse-engineer it.
 BACKTEST_START = "2025-01-01"
 
+ANCHOR_FADE_DAYS = 10   # Policy-rate anchor: trading days assumed for a confirmed repo-rate change
+                        # to fully show up in realized rates. A judgment call, like CONVERGENCE_WEIGHT
+                        # above - there have been too few policy-rate changes on record to fit this
+                        # properly. Chosen as a middle ground: long enough that a single day's call-
+                        # money noise doesn't swing it, short enough to close the lag this was built
+                        # for (the Nov-Dec 2026 misses were largest in the 1-3 weeks after liquidity
+                        # conditions shifted, before realized call money had caught up).
+ANCHOR_CAP_BP = 40.0    # sanity bound on the anchor nudge itself, independent of the fade/overlap math
+
 
 # ----------------------------------------------------------------------------- helpers
 def band_of(rem_yrs):
@@ -68,8 +77,9 @@ def norm_tenor(s):
 
 
 # ----------------------------------------------------------------------------- inputs
-def prepare(curve, hist, call_money=None):
-    """curve: curve_daily rows; hist: auction_vs_curve rows; call_money: overnight rows (optional)."""
+def prepare(curve, hist, call_money=None, policy=None):
+    """curve: curve_daily rows; hist: auction_vs_curve rows; call_money: overnight rows (optional);
+    policy: public.policy_rates rows (effective_date, repo_rate, ...), optional."""
     c = curve.copy()
     c["curve_date"] = pd.to_datetime(c["curve_date"]).astype("datetime64[ns]")
     c = c.sort_values("curve_date").reset_index(drop=True)
@@ -98,7 +108,14 @@ def prepare(curve, hist, call_money=None):
     bonds = h[(h["kind"] == "Bond") & h["cutoff_vs_curve_bp"].notna()].copy()
     bonds["band"] = bonds["rem_yrs"].map(band_of)
     bonds["cm"] = [_cm_before(cm, d) for d in bonds["auc_day"]]
-    return dict(curve=c, hist=h, cm=cm, bills=bills, bonds=bonds)
+
+    pol = pd.DataFrame(columns=["effective_date", "repo_rate", "slf_rate", "sdf_rate"])
+    if policy is not None and len(policy):
+        pol = policy.copy()
+        pol["effective_date"] = pd.to_datetime(pol["effective_date"]).astype("datetime64[ns]")
+        pol = pol.dropna(subset=["effective_date", "repo_rate"]).sort_values("effective_date").reset_index(drop=True)
+
+    return dict(curve=c, hist=h, cm=cm, bills=bills, bonds=bonds, policy=pol)
 
 
 CM_MAX_AGE_DAYS = 5   # a call-money reading older than this many days, relative to the date it's
@@ -147,6 +164,42 @@ def _ols_with_tstats(X, y):
     se = np.sqrt(np.clip(np.diag(XtX_inv) * sigma2, 0, None))
     t = np.divide(beta, se, out=np.zeros_like(beta), where=se > 0)
     return beta, t
+
+
+def _policy_anchor_bp(policy, cm, asof):
+    """Structural nudge toward the central bank's own announced policy corridor (repo rate),
+    separate from the data-driven regressors above. Those only react once realized call money
+    has actually moved - the Nov-Dec 2026 misses show that lag costs 25-40bp right when a
+    liquidity/policy regime shifts, which a backward-looking fit can never fully close on its
+    own. This is NOT fitted or backtested like the others; there have been far too few policy-
+    rate changes on record to estimate a coefficient reliably, so it's a bounded judgment call
+    instead: for ANCHOR_FADE_DAYS trading days after a confirmed repo-rate change, assume the
+    full move should show up in realized rates, and add only the part of that expected move
+    that realized call money hasn't reflected yet - so it never double-counts with the call-
+    rate regressors, and fades to zero on its own once the data catches up or the window passes.
+    Returns 0.0 (never NaN) whenever there's no policy table, no qualifying change, or nothing
+    to compare against - i.e. it only ever does something in the window right after a real cut.
+    """
+    if policy is None or not len(policy) or cm is None or not len(cm):
+        return 0.0
+    p = policy[policy["effective_date"] <= pd.Timestamp(asof)]
+    if len(p) < 2:
+        return 0.0
+    cur, prev = p.iloc[-1], p.iloc[-2]
+    move_bp = (cur["repo_rate"] - prev["repo_rate"]) * 100
+    if move_bp == 0:
+        return 0.0
+    days_since = np.busday_count(cur["effective_date"].date(), pd.Timestamp(asof).date())
+    if days_since < 0:
+        return 0.0
+    expected_frac = min(1.0, days_since / ANCHOR_FADE_DAYS)
+    cm_anchor = _cm_before(cm, cur["effective_date"] - pd.Timedelta(days=1))
+    cm_now = _cm_before(cm, asof)
+    actual_frac = 0.0
+    if pd.notna(cm_anchor) and pd.notna(cm_now):
+        actual_frac = float(np.clip((cm_now - cm_anchor) / (move_bp / 100), 0, 1))
+    remaining = max(0.0, expected_frac - actual_frac)
+    return float(np.clip(move_bp * remaining, -ANCHOR_CAP_BP, ANCHOR_CAP_BP))
 
 
 def _curve_before(curve, day):
@@ -208,6 +261,11 @@ def raw_forecast(kind, tenor, rem_yrs, day, P):
                 shift = slope * (cm_now - cm_avg) / 100
                 c, low, high = c + shift, low + shift, high + shift
                 method += f" (liquidity-adjusted {slope:+.1f}bp per 1pt call rate, now {cm_now:.2f}% vs avg {cm_avg:.2f}%)"
+
+        anchor_bp = _policy_anchor_bp(P.get("policy"), P["cm"], asof)
+        if anchor_bp:
+            c, low, high = c + anchor_bp / 100, low + anchor_bp / 100, high + anchor_bp / 100
+            method += f" + policy-rate anchor ({anchor_bp:+.1f}bp)"
 
         out.update(curve_date=cv["curve_date"], curve_yield=cy, raw_central=c, raw_low=low, raw_high=high, method=method)
         return out
@@ -278,6 +336,11 @@ def raw_forecast(kind, tenor, rem_yrs, day, P):
             shift = c_new - c
             c, low, high = c_new, low + shift, high + shift
             method += f" (blended {CONVERGENCE_WEIGHT:.0%} toward current call-rate level)"
+
+        anchor_bp = _policy_anchor_bp(P.get("policy"), P["cm"], asof)
+        if anchor_bp:
+            c, low, high = c + anchor_bp / 100, low + anchor_bp / 100, high + anchor_bp / 100
+            method += f" + policy-rate anchor ({anchor_bp:+.1f}bp)"
 
         out.update(raw_central=c, raw_low=low, raw_high=high, method=method)
         return out
@@ -520,7 +583,8 @@ def update_log(engine, today=None, schema="public"):
     cm = read(f"SELECT data_date, rate_avg FROM {pre}call_money WHERE product = 'Overnight'")
     cal = read(f"SELECT * FROM {pre}notified_amounts")
     old = read(f"SELECT * FROM {pre}forecast_log")
-    P = prepare(curve, hist, cm)
+    policy = read(f"SELECT effective_date, repo_rate, slf_rate, sdf_rate FROM {pre}policy_rates")
+    P = prepare(curve, hist, cm, policy)
     log = build_log(P, cal, old, today)
     log.to_sql("forecast_log", engine, schema=sch, if_exists="replace", index=False, chunksize=1000, method="multi")
     live = log[log["source"] == "live"]
