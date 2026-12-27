@@ -97,12 +97,16 @@ def scrape_single_date(date_str):
         time.sleep(0.1)  # Micro-delay per worker to prevent socket saturation
         resp = session.post(URL, data=payload, headers=headers, timeout=30)
         if resp.status_code != 200:
-            return date_str, 0
+            return date_str, 0, f"http {resp.status_code}"
 
         soup = BeautifulSoup(resp.text, 'html.parser')
         table = soup.find("table", {"class": "table"})
         if not table or not table.find("tbody"):
-            return date_str, 0
+            # A 200 with no table usually means either a genuinely empty GSOM page, or a
+            # bot-protection/"Request Rejected" page served with a 200 status - those look
+            # identical as a bare row count, so log enough to tell them apart next time.
+            title = soup.title.get_text(strip=True) if soup.title else ""
+            return date_str, 0, f"len={len(resp.text)} table_found={table is not None} title='{title[:60]}'"
 
         rows = table.find("tbody").find_all("tr")
         records = []
@@ -133,12 +137,12 @@ def scrape_single_date(date_str):
 
         if records:
             upsert_records(records)
-            return date_str, len(records)
-        return date_str, 0
+            return date_str, len(records), None
+        return date_str, 0, "table found but no rows parsed"
 
     except Exception as e:
         print(f"[ERROR] {date_str}: {e}", flush=True)
-        return date_str, 0
+        return date_str, 0, f"error {e}"
 
 def main():
     # End date = today in Bangladesh time (GitHub Actions servers run in UTC)
@@ -189,12 +193,13 @@ def main():
         futures = {executor.submit(scrape_single_date, d): d for d in dates}
         for future in concurrent.futures.as_completed(futures):
             completed += 1
-            d_str, row_count = future.result()
+            d_str, row_count, diag = future.result()
             if row_count > 0:
                 total_rows += row_count
                 print(f"[{completed}/{len(dates)}] [OK] {d_str} -> +{row_count} T-Bill records", flush=True)
             else:
-                print(f"[{completed}/{len(dates)}] [SKIP/EMPTY] {d_str}", flush=True)
+                suffix = f"  ({diag})" if diag else ""
+                print(f"[{completed}/{len(dates)}] [SKIP/EMPTY] {d_str}{suffix}", flush=True)
 
     print(f"\nFINISHED! Synced a total of {total_rows} T-Bill records.", flush=True)
 
